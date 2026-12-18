@@ -3,6 +3,7 @@
 // 4h candles load through a rate limiter, are cached in IndexedDB, and refresh when each 4h candle closes.
 import { analyze, thesis, fmtPrice, GRADES, H4, DAY, MIN_BARS } from './engine.js';
 import { drawChart } from './chart.js';
+import { newTrade, checkTick, checkBars, isTaken, shouldTake, stats, pnlAt } from './trades.js';
 
 const API = 'https://api.hyperliquid.xyz/info';
 const WS_URL = 'wss://api.hyperliquid.xyz/ws';
@@ -18,9 +19,14 @@ const etClock = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York',
 const etShort = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 const usd = (v, d = 2) => (v < 0 ? '-$' : '$') + Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
 const pct = (v, d = 1) => (v >= 0 ? '+' : '') + (v * 100).toFixed(d) + '%';
+const money = v => (v < 0 ? '-$' : '+$') + Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const fmtR = r => (r < 0 ? '' : '+') + r.toFixed(2) + 'R';
+const dur = ms => { const m = Math.max(0, Math.round(ms / 60000)); return m >= 60 ? `${Math.floor(m / 60)}h ${m % 60}m` : `${m}m`; };
+const durShort = ms => { const m = Math.max(0, Math.floor(ms / 60000)); return m >= 2880 ? `${Math.floor(m / 1440)}d` : m >= 60 ? `${Math.floor(m / 60)}h` : `${m}m`; };
+const signCls = v => (v < 0 ? 'neg' : 'pos');
 
 // ---------- settings ----------
-const S = { risk: 25, minVol: 3e6, type: 'all', side: 'both', minGrade: 'C', q: '' };
+const S = { risk: 25, minVol: 3e6, type: 'all', side: 'both', minGrade: 'C', q: '', tab: 'scr' };
 try { Object.assign(S, JSON.parse(localStorage.getItem(SET_KEY) || '{}')); } catch { /* private mode */ }
 S.q = '';
 function saveSettings() { try { const { q, ...keep } = S; localStorage.setItem(SET_KEY, JSON.stringify(keep)); } catch { /* ignore */ } }
@@ -69,25 +75,90 @@ let db = null;
 function idbOpen() {
   return new Promise(res => {
     try {
-      const r = indexedDB.open('hlswing', 1);
-      r.onupgradeneeded = () => r.result.createObjectStore('candles');
+      const r = indexedDB.open('hlswing', 2); // v2 adds the trades store; candles are kept
+      r.onupgradeneeded = () => { const d = r.result; for (const s of ['candles', 'trades']) if (!d.objectStoreNames.contains(s)) d.createObjectStore(s); };
       r.onsuccess = () => { db = r.result; res(); };
       r.onerror = () => res();
+      r.onblocked = () => res();
     } catch { res(); }
   });
 }
-function idbAll() {
+function idbAll(store = 'candles') {
   return new Promise(res => {
     if (!db) return res([]);
     try {
       const out = [];
-      const req = db.transaction('candles').objectStore('candles').openCursor();
+      const req = db.transaction(store).objectStore(store).openCursor();
       req.onsuccess = () => { const c = req.result; if (c) { out.push([c.key, c.value]); c.continue(); } else res(out); };
       req.onerror = () => res(out);
     } catch { res([]); }
   });
 }
-function idbPut(k, v) { if (!db) return; try { db.transaction('candles', 'readwrite').objectStore('candles').put(v, k); } catch { /* quota */ } }
+function idbPut(k, v, store = 'candles') { if (!db) return; try { db.transaction(store, 'readwrite').objectStore(store).put(v, k); } catch { /* quota */ } }
+
+// ---------- paper trades ----------
+const T = new Map();  // id -> trade
+const TC = new Map(); // coin -> trades on that market
+let tradesReady = false;
+let opened = [], closed = [];
+const tradesFor = coin => TC.get(coin) || [];
+function indexTrade(t) {
+  T.set(t.id, t);
+  const a = TC.get(t.coin) || [];
+  const i = a.findIndex(x => x.id === t.id);
+  if (i >= 0) a[i] = t; else a.push(t);
+  TC.set(t.coin, a);
+}
+function saveTrade(t) {
+  indexTrade(t);
+  const { catching, catchRetry, ...keep } = t;
+  idbPut(t.id, keep, 'trades');
+}
+const liveTrades = () => [...T.values()].filter(t => t.status === 'live');
+const priceFresh = (now = Date.now()) => now - lastMsg < 6000 || now - lastPollOk < 8000;
+
+// Open a paper trade when a C-or-better setup is in its entry zone and hasn't been taken.
+function maybeTake(m) {
+  if (!booted || !tradesReady || m.stale || !m.res?.ok || !priceFresh()) return;
+  const now = Date.now();
+  for (const s of m.res.setups) {
+    if (!shouldTake(s) || isTaken(tradesFor(m.coin), m.coin, s, now)) continue;
+    const t = newTrade(m, s, now, S.risk, thesis(m.res, s));
+    if (!t) continue;
+    saveTrade(t);
+    opened.push(t);
+  }
+}
+
+// Trades not watched for over 90s (app closed or asleep) are held until 15-minute candles fill the gap.
+function markGaps(now = Date.now()) {
+  for (const t of T.values()) if (t.status === 'live' && !t.catching && now - t.checkedTo > 90e3) t.catching = true;
+}
+const M15 = 15 * 60e3;
+let catchingUp = false;
+async function catchUp() {
+  if (catchingUp) return;
+  catchingUp = true;
+  try {
+    const groups = new Map();
+    for (const t of T.values()) if (t.status === 'live' && t.catching) { const g = groups.get(t.coin) || []; g.push(t); groups.set(t.coin, g); }
+    for (const [coin, list] of groups) {
+      const now = Date.now();
+      const from = Math.max(Math.min(...list.map(t => t.checkedTo)) - M15, now - 3 * DAY);
+      try {
+        const raw = await post({ type: 'candleSnapshot', req: { coin, interval: '15m', startTime: from, endTime: now } }, 20 + Math.ceil((now - from) / M15 / 60));
+        const bars = raw.map(b => ({ t: b.t, o: +b.o, h: +b.h, l: +b.l, c: +b.c }));
+        for (const t of list) {
+          delete t.catching; delete t.catchRetry;
+          const done = checkBars(t, bars, M15);
+          if (done) { saveTrade(done); closed.push(done); } else { t.checkedTo = now; saveTrade(t); }
+        }
+      } catch (e) { console.warn('catch-up', coin, e); for (const t of list) t.catchRetry = true; }
+    }
+  } finally { catchingUp = false; }
+  renderTrades();
+}
+function persistLive() { for (const t of liveTrades()) saveTrade(t); }
 
 // ---------- markets ----------
 function upsertMarket(dex, u, c) {
@@ -120,6 +191,7 @@ async function refreshCtx(all) {
 }
 // Runs every minute: retries anything that failed at startup (rate limits, offline), refreshes funding and volume.
 async function periodic() {
+  if (liveTrades().some(t => t.catching)) catchUp(); // retry a catch-up that failed
   if (!dexesOk) await loadDexes();
   await refreshCtx(!ctxOk);
   syncSubs();
@@ -205,7 +277,8 @@ function analyzeOne(m) {
   m.res = analyze({ coin: m.coin, dex: m.dex, bars: m.bars, price: m.live, ctx: m.ctx });
   m.anPx = m.live; m.anT = m.bars[m.bars.length - 1].t;
   const s = m.res.best;
-  if (booted && s?.grade === 'A' && prev && prev !== 'A' && passType(m) && (S.side === 'both' || S.side === s.dir)) toast(`${m.name} ${s.dir} just graded A`);
+  if (booted && s?.grade === 'A' && prev && prev !== 'A' && passType(m) && (S.side === 'both' || S.side === s.dir) && !isTaken(tradesFor(m.coin), m.coin, s, Date.now())) toast(`${m.name} ${s.dir} just graded A`);
+  maybeTake(m);
 }
 
 // ---------- live prices ----------
@@ -296,11 +369,187 @@ function tick() {
     applyLive(m, now);
     if (m.live !== m.anPx || m.bars[m.bars.length - 1].t !== m.anT) analyzeOne(m);
   }
+  // paper trades: exits on live prices (trades waiting on a candle catch-up are skipped)
+  if (tradesReady && priceFresh(now)) {
+    for (const tr of liveTrades()) {
+      if (tr.catching) continue;
+      const px = M.get(tr.coin)?.live;
+      if (!(px > 0)) continue;
+      const done = checkTick(tr, px, now);
+      if (done) { saveTrade(done); closed.push(done); } else tr.checkedTo = now;
+    }
+  }
   const t = etClock.format(now) + ' ET';
   $('clock').textContent = mode === 'live' ? `Live · ${t}` : mode === 'polling' ? `Polling · ${t}` : mode === 'offline' ? 'Offline' : 'Connecting';
   tickN++;
-  if (tickN % 15 === 0) render(); else patchAll();
-  if (openCoin) patchSheet();
+  if (tickN % 30 === 0) persistLive();
+  if (opened.length || closed.length) noticeTrades();
+  if (S.tab === 'scr') { if (tickN % 15 === 0) render(); else patchAll(); }
+  else if (S.tab === 'live') patchLive();
+  updateBadge();
+  if (openCoin) patchSheet(); else if (openTradeId) patchTradeSheet();
+}
+
+function noticeTrades() {
+  const parts = [];
+  if (closed.length === 1) { const c = closed[0]; parts.push(`${c.name} ${c.dir} ${c.outcome === 'target' ? 'hit target' : c.outcome === 'stop' ? 'stopped out' : 'closed at 48h'} ${money(c.pnl)}`); }
+  else if (closed.length) parts.push(`${closed.length} trades closed ${money(closed.reduce((s, c) => s + c.pnl, 0))}`);
+  if (opened.length === 1) { const o = opened[0]; parts.push(`Took ${o.name} ${o.dir} (${o.grade}) at ${fmtPrice(o.entry)}`); }
+  else if (opened.length) parts.push(`Took ${opened.length} new trades`);
+  opened = []; closed = [];
+  toast(parts.join(' · '));
+  renderTrades();
+}
+function renderTrades() {
+  if (S.tab === 'live') renderLive();
+  if (S.tab === 'res') renderResults();
+  if (S.tab === 'scr') scheduleRender();
+  updateBadge();
+}
+function updateBadge() { const n = liveTrades().length, b = $('liveBadge'); b.hidden = !n; b.textContent = n; }
+
+// ---------- Live and Results ----------
+const TROW_HTML = '<span class="g"></span><span><span class="l1"><span class="sym"></span><span class="dex"></span><span class="dir"></span></span><span class="l2"></span></span><span class="right"><span class="px num"></span><span class="chg num"></span></span>';
+const liveRows = new Map();
+function fillTradeRow(el, t) {
+  const q = el._q || (el._q = { g: el.querySelector('.g'), sym: el.querySelector('.sym'), dex: el.querySelector('.dex'), dir: el.querySelector('.dir'), l2: el.querySelector('.l2'), px: el.querySelector('.px'), chg: el.querySelector('.chg'), prog: el.querySelector('.prog') });
+  q.g.textContent = t.grade; q.g.className = 'g g' + t.grade;
+  q.sym.textContent = t.name;
+  q.dex.textContent = t.dex; q.dex.hidden = !t.dex;
+  q.dir.textContent = t.dir.toUpperCase(); q.dir.className = 'dir ' + t.dir;
+  return q;
+}
+function renderLive() {
+  const list = liveTrades().sort((a, b) => b.takenAt - a.takenAt);
+  const box = $('liveList'), keep = new Set();
+  list.forEach((t, i) => {
+    let el = liveRows.get(t.id);
+    if (!el) {
+      el = document.createElement('button'); el.className = 'row'; el.dataset.id = t.id;
+      el.innerHTML = TROW_HTML + '<span class="prog"><i></i></span>';
+      liveRows.set(t.id, el);
+      fillTradeRow(el, t);
+    }
+    if (box.children[i] !== el) box.insertBefore(el, box.children[i] || null);
+    keep.add(t.id);
+  });
+  for (const [id, el] of liveRows) if (!keep.has(id)) { el.remove(); liveRows.delete(id); }
+  $('liveEmpty').hidden = list.length > 0;
+  patchLive();
+}
+function patchLive() {
+  const now = Date.now();
+  let total = 0, totalR = 0, n = 0;
+  for (const [id, el] of liveRows) {
+    const t = T.get(id);
+    if (!t || t.status !== 'live') continue;
+    const px = M.get(t.coin)?.live || t.entry;
+    const { pnl, r } = pnlAt(t, px);
+    total += pnl; totalR += r; n++;
+    const q = el._q;
+    q.px.textContent = money(pnl); q.px.className = 'px num ' + signCls(pnl);
+    q.chg.textContent = fmtR(r); q.chg.className = 'chg num ' + signCls(r);
+    q.l2.textContent = t.catching ? `${t.label} · checking candles` : `${t.label} · ${durShort(now - t.takenAt)} in · ${durShort(t.expiresAt - now)} left`;
+    const span = t.target - t.stop;
+    el.style.setProperty('--e', ((t.entry - t.stop) / span * 100).toFixed(1) + '%');
+    el.style.setProperty('--p', Math.min(100, Math.max(0, (px - t.stop) / span * 100)).toFixed(1) + '%');
+    el.setAttribute('aria-label', `${t.name} ${t.dir}, grade ${t.grade}, ${money(pnl)}, ${fmtR(r)}`);
+  }
+  const lp = $('livePnl');
+  lp.textContent = money(total); lp.className = 'num ' + signCls(total);
+  $('liveSub').innerHTML = n ? `${n} open trade${n === 1 ? '' : 's'}<br>${fmtR(totalR)} total` : 'No open trades';
+}
+const OUTCOME = { target: 'Target', stop: 'Stop', time: '48h exit' };
+function renderResults() {
+  const done = [...T.values()].filter(t => t.status === 'closed').sort((a, b) => b.exitAt - a.exitAt);
+  const all = stats(done);
+  const rp = $('resPnl');
+  rp.textContent = money(all.pnl); rp.className = 'num ' + signCls(all.pnl);
+  $('resSub').innerHTML = all.n ? `${all.n} trade${all.n === 1 ? '' : 's'} · ${(all.winRate * 100).toFixed(0)}% won<br>avg ${fmtR(all.avgR)} per trade` : 'No closed trades';
+  const row = (label, s) => `<tr><td>${label}</td><td>${s.n}</td><td>${s.n ? (s.winRate * 100).toFixed(0) + '%' : '-'}</td><td class="${signCls(s.avgR)}">${s.n ? fmtR(s.avgR) : '-'}</td><td class="${signCls(s.pnl)}">${s.n ? money(s.pnl) : '-'}</td></tr>`;
+  $('gradeRows').innerHTML = ['A', 'B', 'C'].map(g => row(g, stats(done.filter(t => t.grade === g)))).join('') + row('All', all);
+  $('resList').innerHTML = done.slice(0, 300).map(t => `<button class="row" data-id="${esc(t.id)}">
+    <span class="g g${esc(t.grade)}">${esc(t.grade)}</span>
+    <span><span class="l1"><span class="sym">${esc(t.name)}</span>${t.dex ? `<span class="dex">${esc(t.dex)}</span>` : ''}<span class="dir ${t.dir}">${t.dir.toUpperCase()}</span></span>
+    <span class="l2"><span class="oc ${t.outcome}">${OUTCOME[t.outcome]}</span> · ${esc(t.label)} · ${durShort(Date.now() - t.exitAt)} ago</span></span>
+    <span class="right"><span class="px num ${signCls(t.pnl)}">${money(t.pnl)}</span><span class="chg num ${signCls(t.r)}">${fmtR(t.r)}</span></span></button>`).join('');
+  $('resEmpty').hidden = done.length > 0;
+}
+
+function setTab(tab) {
+  S.tab = tab; saveSettings();
+  for (const b of $('tabs').querySelectorAll('button')) { if (b.dataset.tab === tab) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); }
+  $('vScr').hidden = tab !== 'scr'; $('scrCtl').hidden = tab !== 'scr';
+  $('vLive').hidden = tab !== 'live'; $('vRes').hidden = tab !== 'res';
+  if (tab === 'scr') render(); else if (tab === 'live') renderLive(); else renderResults();
+  window.scrollTo(0, 0);
+}
+
+// ---------- trade sheet ----------
+let openTradeId = null;
+const TRADE_HTML = `
+<div class="hero"><span class="g" data-k="g"></span><div><div class="big num" data-k="pnl"></div><div class="sub num" data-k="sub"></div></div></div>
+<div class="status" data-k="status"></div>
+<div class="plan">
+  <div class="cell"><small>Entry</small><b class="num" data-k="entry"></b><i class="num" data-k="entryD"></i></div>
+  <div class="cell stop"><small>Stop</small><b class="num" data-k="stop"></b><i class="num" data-k="stopD"></i></div>
+  <div class="cell tgt"><small>Target</small><b class="num" data-k="target"></b><i class="num" data-k="targetD"></i></div>
+</div>
+<canvas class="chart" data-k="chart" role="img" aria-label="4 hour chart with the trade's entry, stop and target"></canvas>
+<h3>Trade</h3>
+<div class="size">
+  <div class="cell"><small>Size</small><b class="num" data-k="size"></b><i class="num" data-k="notional"></i></div>
+  <div class="cell"><small>Risk</small><b class="num" data-k="risk"></b><i data-k="rr"></i></div>
+  <div class="cell"><small>Opened</small><b class="num" data-k="opened"></b><i data-k="openedSub"></i></div>
+  <div class="cell"><small data-k="endLabel"></small><b class="num" data-k="end"></b><i data-k="endSub"></i></div>
+</div>
+<h3>Thesis at entry</h3>
+<p class="thesis" data-k="thesis"></p>
+<div class="acts"><button class="btn" data-k="market">Current setups</button><a class="btn pri" data-k="hl" target="_blank" rel="noopener">Open on Hyperliquid</a></div>`;
+
+function openTradeSheet(id) {
+  const t = T.get(id);
+  if (!t) return;
+  openCoin = null; openTradeId = id;
+  const body = $('sheetBody');
+  body.innerHTML = TRADE_HTML;
+  sheetEls = {};
+  for (const el of body.querySelectorAll('[data-k]')) sheetEls[el.dataset.k] = el;
+  sheetEls.hl.href = `https://app.hyperliquid.xyz/trade/${t.coin}`;
+  sheetEls.market.hidden = !M.get(t.coin)?.res;
+  sheetEls.market.addEventListener('click', () => openSheet(t.coin));
+  $('sheet').classList.add('open'); $('sheet').scrollTop = 0;
+  document.documentElement.style.overflow = 'hidden';
+  patchTradeSheet();
+}
+function patchTradeSheet() {
+  const t = T.get(openTradeId);
+  if (!t || !sheetEls) return;
+  const E = sheetEls, live = t.status === 'live', now = Date.now();
+  const m = M.get(t.coin);
+  const px = live ? (m?.live || t.entry) : t.exit;
+  const { pnl, r } = live ? pnlAt(t, px) : t;
+  $('sheetTitle').textContent = `${t.name}${t.dex ? ' · ' + t.dex : ''} · ${t.dir.toUpperCase()} · ${live ? 'Live' : 'Closed'}`;
+  E.g.textContent = t.grade; E.g.className = 'g g' + t.grade;
+  E.pnl.textContent = money(pnl); E.pnl.className = 'big num ' + signCls(pnl);
+  E.sub.textContent = `${fmtR(r)} · ${t.label} · score ${t.score} at entry`;
+  const span = t.target - t.stop, prog = Math.min(100, Math.max(0, (px - t.stop) / span * 100));
+  E.status.textContent = live
+    ? `${t.catching ? 'Checking candles from while the app was closed. ' : ''}Price ${fmtPrice(px)}, ${prog.toFixed(0)}% of the way from stop to target. Closes at the target, the stop, or at market in ${dur(t.expiresAt - now)}.`
+    : `${OUTCOME[t.outcome]}: closed at ${fmtPrice(t.exit)} after ${dur(t.exitAt - t.takenAt)}.`;
+  E.entry.textContent = fmtPrice(t.entry); E.entryD.textContent = live ? pct(px / t.entry - 1, 2) + ' now' : 'filled';
+  E.stop.textContent = fmtPrice(t.stop); E.stopD.textContent = pct(t.stop / t.entry - 1, 2);
+  E.target.textContent = fmtPrice(t.target); E.targetD.textContent = pct(t.target / t.entry - 1, 2);
+  E.size.textContent = `${t.size.toLocaleString('en-US', { maximumSignificantDigits: 5 })} ${t.name}`;
+  E.notional.textContent = `${usd(t.size * t.entry)} notional`;
+  E.risk.textContent = usd(t.riskUsd); E.rr.textContent = `${t.rr.toFixed(2)}R to ${(t.targetLabel || 'target').replace(/^the |^a /, '')}`;
+  E.opened.textContent = etShort.format(t.takenAt) + ' ET'; E.openedSub.textContent = `at ${fmtPrice(t.entry)}`;
+  E.endLabel.textContent = live ? 'Closes by' : 'Closed';
+  E.end.textContent = etShort.format(live ? t.expiresAt : t.exitAt) + ' ET';
+  E.endSub.textContent = live ? `${dur(t.expiresAt - now)} left` : `at ${fmtPrice(t.exit)}`;
+  E.thesis.textContent = t.thesis || '';
+  E.chart.hidden = !m?.bars;
+  if (m?.bars) drawChart(E.chart, m.bars, { dir: t.dir, type: t.type, entry: t.entry, stop: t.stop, target: t.target, zone: t.zone, level: t.level });
 }
 
 // ---------- list ----------
@@ -308,7 +557,11 @@ const rows = new Map();
 const ROW_HTML = '<span class="g"></span><span><span class="l1"><span class="sym"></span><span class="dex"></span><span class="dir"></span></span><span class="l2"></span></span><span class="right"><span class="px num"></span><span class="chg num"></span></span>';
 const minScore = () => (GRADES.find(g => g[0] === S.minGrade) || GRADES[2])[1];
 const passType = m => S.type === 'all' || (S.type === 'crypto' ? m.dex === '' : m.dex !== '');
-const pick = m => (m.res?.setups || []).find(s => S.side === 'both' || s.dir === S.side) || null;
+// The market's best setup for the side filter, skipping setups already taken as paper trades.
+const pick = m => {
+  const now = Date.now(), tr = tradesFor(m.coin);
+  return (m.res?.setups || []).find(s => (S.side === 'both' || s.dir === S.side) && !isTaken(tr, m.coin, s, now)) || null;
+};
 const stCls = st => (st === 'In zone' ? 'in' : st === 'Near' ? 'near' : 'wait');
 
 function listItems() {
@@ -427,6 +680,7 @@ const SHEET_HTML = `
 <h3>Thesis</h3>
 <p class="thesis" data-k="thesis"></p>
 <ul class="flags" data-k="flags"></ul>
+<div data-k="tradesWrap"><h3>Paper trades on this market</h3><div class="alts" data-k="trades"></div></div>
 <div data-k="altsWrap"><h3>Other setups on this market</h3><div class="alts" data-k="alts"></div></div>
 <div class="acts"><a class="btn" data-k="hl" target="_blank" rel="noopener">Open on Hyperliquid</a><button class="btn pri" data-k="copy">Copy plan</button></div>`;
 
@@ -434,7 +688,7 @@ function openSheet(coin) {
   const m = M.get(coin);
   const s = m && pick(m);
   if (!m || !m.res) return;
-  openCoin = coin; openKey = s ? s.dir + s.type : null;
+  openCoin = coin; openTradeId = null; openKey = s ? s.dir + s.type : null;
   const body = $('sheetBody');
   body.innerHTML = SHEET_HTML;
   sheetEls = {};
@@ -444,17 +698,18 @@ function openSheet(coin) {
   ri.addEventListener('input', () => { const v = +ri.value; if (v > 0) { S.risk = v; saveSettings(); patchSheet(); } });
   sheetEls.copy.addEventListener('click', copyPlan);
   sheetEls.alts.addEventListener('click', e => { const b = e.target.closest('[data-key]'); if (b) { openKey = b.dataset.key; patchSheet(); $('sheet').scrollTo({ top: 0, behavior: 'smooth' }); } });
+  sheetEls.trades.addEventListener('click', e => { const b = e.target.closest('[data-id]'); if (b) openTradeSheet(b.dataset.id); });
   sheetEls.hl.href = `https://app.hyperliquid.xyz/trade/${m.coin}`;
   $('sheet').classList.add('open');
   $('sheet').scrollTop = 0;
   document.documentElement.style.overflow = 'hidden';
   patchSheet();
 }
-function closeSheet() { $('sheet').classList.remove('open'); openCoin = null; sheetEls = null; document.documentElement.style.overflow = ''; }
+function closeSheet() { $('sheet').classList.remove('open'); openCoin = null; openTradeId = null; sheetEls = null; document.documentElement.style.overflow = ''; }
 
 function currentSetup(m) {
-  const set = m.res?.setups || [];
-  return set.find(s => s.dir + s.type === openKey) || null;
+  const now = Date.now(), tr = tradesFor(m.coin);
+  return (m.res?.setups || []).find(s => s.dir + s.type === openKey && !isTaken(tr, m.coin, s, now)) || null;
 }
 function sizing(m, s) {
   const per = Math.abs(s.entry - s.stop);
@@ -474,14 +729,20 @@ function patchSheet() {
   const E = sheetEls;
   let s = currentSetup(m);
   const gone = !s && openKey;
-  if (!s) s = pick(m) || m.res?.best || null;
+  const nowLive = gone && tradesFor(m.coin).some(t => t.status === 'live' && t.dir + t.type === openKey);
+  if (!s) s = pick(m) || null;
   $('sheetTitle').textContent = `${m.name}${m.dex ? ' · ' + m.dex : ''}${s ? ' · ' + s.dir.toUpperCase() : ''}`;
   E.px.textContent = fmtPrice(m.live);
   const ch = m.ctx.prevDay > 0 ? m.live / m.ctx.prevDay - 1 : 0;
   E.sub.innerHTML = `<span class="${ch >= 0 ? 'pos' : 'neg'}">${pct(ch)}</span> 24h · ${usd(m.ctx.vol24 / 1e6, 1)}M volume · funding ${(m.ctx.funding * 24 * 365 * 100).toFixed(0)}% APR`;
+  const mine = tradesFor(m.coin).filter(t => t.status === 'live' || Date.now() - t.exitAt < DAY);
+  E.tradesWrap.hidden = !mine.length;
+  // static text (no ticking P&L) so the buttons aren't rebuilt under your finger every second
+  const th = mine.map(t => `<button data-id="${esc(t.id)}"><span><b class="dir ${t.dir}">${t.dir.toUpperCase()}</b> ${esc(t.label)} · ${t.grade}</span><span class="num ${t.status === 'live' ? '' : signCls(t.r)}">${t.status === 'live' ? 'Live, tap for P&amp;L' : OUTCOME[t.outcome] + ' ' + fmtR(t.r)}</span></button>`).join('');
+  if (E.trades._h !== th) { E.trades.innerHTML = th; E.trades._h = th; }
   if (!s) {
     E.g.textContent = '-'; E.g.className = 'g';
-    E.status.textContent = m.stale ? 'Updating candles.' : 'No setup on this market right now.';
+    E.status.textContent = m.stale ? 'Updating candles.' : nowLive ? 'This setup is now a live paper trade (below). No other setup on this market right now.' : 'No setup on this market right now.';
     for (const k of ['entry', 'stop', 'target', 'entryD', 'stopD', 'targetD', 'size', 'notional', 'rr', 'rrSub', 'loss', 'gain', 'fund', 'fundSub', 'margin', 'marginSub', 'thesis']) E[k].textContent = '';
     E.bars.innerHTML = ''; E.flags.innerHTML = ''; E.altsWrap.hidden = true;
     drawChart(E.chart, m.bars, null);
@@ -493,7 +754,7 @@ function patchSheet() {
   const st = m.stale ? 'Updating candles; numbers may be stale.'
     : s.status === 'In zone' ? `In the entry zone now. ${long ? 'Long' : 'Short'} at market, or rest a limit near ${fmtPrice(s.entry)}.`
     : `${Math.abs(away * 100).toFixed(2)}% ${away < 0 ? 'below' : 'above'} price. Waiting for a ${long ? 'pullback' : 'bounce'} to ${fmtPrice(s.entry)}.`;
-  E.status.textContent = (gone ? 'The setup you opened is no longer valid; showing the current best. ' : '') + `${s.label}, score ${s.score}. ${st}`;
+  E.status.textContent = (nowLive ? 'The setup you opened is now a live paper trade (below); showing the next one. ' : gone ? 'The setup you opened is no longer valid; showing the current best. ' : '') + `${s.label}, score ${s.score}. ${st}`;
   E.entry.textContent = fmtPrice(s.entry); E.entryD.textContent = s.status === 'In zone' ? 'at market' : pct(away, 2) + ' away';
   E.stop.textContent = fmtPrice(s.stop); E.stopD.textContent = pct(s.stop / s.entry - 1, 2);
   E.target.textContent = fmtPrice(s.target); E.targetD.textContent = pct(s.target / s.entry - 1, 2);
@@ -515,9 +776,10 @@ function patchSheet() {
   if (s.crowded) flags.push('Funding is crowded against this side, over 30% APR beyond normal.');
   if (s.extended) flags.push('Extended: price is more than 2.5 daily ATRs from the 20-day EMA, so a chase here carries extra risk.');
   E.flags.innerHTML = flags.map(f => `<li>${esc(f)}</li>`).join('');
-  const alts = (m.res.setups || []).filter(x => x !== s);
+  const alts = (m.res.setups || []).filter(x => x !== s && !isTaken(tradesFor(m.coin), m.coin, x, Date.now()));
   E.altsWrap.hidden = !alts.length;
-  E.alts.innerHTML = alts.map(x => `<button data-key="${esc(x.dir + x.type)}"><span><b class="dir ${x.dir}">${x.dir.toUpperCase()}</b> ${esc(x.label)}</span><span class="num">${x.grade} · ${x.score}</span></button>`).join('');
+  const ah = alts.map(x => `<button data-key="${esc(x.dir + x.type)}"><span><b class="dir ${x.dir}">${x.dir.toUpperCase()}</b> ${esc(x.label)}</span><span class="num">${x.grade} · ${x.score}</span></button>`).join('');
+  if (E.alts._h !== ah) { E.alts.innerHTML = ah; E.alts._h = ah; }
   drawChart(E.chart, m.bars, s);
 }
 
@@ -569,6 +831,8 @@ function bindUI() {
   g.addEventListener('change', () => { S.minGrade = g.value; saveSettings(); render(); });
   $('q').addEventListener('input', e => { S.q = e.target.value; render(); });
   $('list').addEventListener('click', e => { const r = e.target.closest('.row'); if (r) openSheet(r.dataset.coin); });
+  for (const id of ['liveList', 'resList']) $(id).addEventListener('click', e => { const r = e.target.closest('.row'); if (r) openTradeSheet(r.dataset.id); });
+  $('tabs').addEventListener('click', e => { const b = e.target.closest('button'); if (b) setTab(b.dataset.tab); });
   $('closeSheet').addEventListener('click', closeSheet);
   $('openSettings').addEventListener('click', openSettings);
   $('closeSettings').addEventListener('click', closeSettings);
@@ -581,10 +845,11 @@ function bindUI() {
   });
   document.addEventListener('keydown', e => { if (e.key === 'Escape') { if ($('settings').classList.contains('open')) closeSettings(); else if (openCoin) closeSheet(); } });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { try { ws?.close(); } catch { /* ignore */ } }
-    else { connectWS(); refreshCtx(false).then(() => { syncSubs(); tick(); }); }
+    if (document.hidden) { persistLive(); try { ws?.close(); } catch { /* ignore */ } }
+    else { markGaps(); catchUp(); connectWS(); refreshCtx(false).then(() => { syncSubs(); tick(); }); }
   });
-  window.addEventListener('resize', () => { if (openCoin) patchSheet(); });
+  window.addEventListener('pagehide', persistLive);
+  window.addEventListener('resize', () => { if (openCoin) patchSheet(); else if (openTradeId) patchTradeSheet(); });
 }
 
 // ---------- boot ----------
@@ -594,6 +859,10 @@ async function boot() {
   connectWS(); // prices start streaming while markets and candles load
   setInterval(tick, 1000);
   await idbOpen();
+  for (const [, t] of await idbAll('trades')) if (t?.id) indexTrade(t);
+  markGaps(); // hold exits on trades that weren't watched while the app was closed, until candles fill the gap
+  tradesReady = true;
+  setTab(S.tab);
   await loadDexes();
   await refreshCtx(true);
   const cur = Math.floor(Date.now() / H4) * H4;
@@ -607,6 +876,7 @@ async function boot() {
       m.res = analyze({ coin, dex: m.dex, bars: m.bars, price: m.bars[m.bars.length - 1].c, ctx: m.ctx });
     } else { applyLive(m); analyzeOne(m); }
   }
+  await catchUp(); // trade outcomes first, then the candle refresh
   for (const m of universe()) if (!m.bars || m.stale || (m.fetchedAt || 0) < cur) enqueue(m);
   lastBoundary = cur;
   syncSubs();

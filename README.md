@@ -2,7 +2,9 @@
 
 A phone-first web app that scans every liquid Hyperliquid perp, including HIP-3 markets (stocks, indices, commodities, FX), and grades the best 1 to 2 day swing setup on each one A, B or C. Prices update every second. Each setup comes with entry, stop, target, R:R, a dollar sizing calculator and a plain-English thesis.
 
-It is a screener only: no wallet, no keys, no orders. Everything runs in your browser against Hyperliquid's public API.
+It also paper-trades every setup graded C or better that reaches its entry, so the Live and Results tabs show how each grade actually performs.
+
+It is a screener only: no wallet, no keys, no real orders. Everything runs in your browser against Hyperliquid's public API.
 
 ## Use it on iPhone
 
@@ -39,11 +41,22 @@ Grades rank setup quality. They are not win rates. Log how A and B setups actual
 
 HIP-4 outcome markets are left out: they settle at 0 or 1, so chart setups don't apply.
 
+## Paper trades: Live and Results tabs
+
+- **Opening:** when a setup graded C or better reaches its entry ("In zone"), a paper trade opens at that price, sized so the stop loses your risk per trade. It moves to **Live** and leaves the screener, so a different setup can form on the same market with its own grade.
+- **No double counting:** each setup is taken once (identified by its FVG, swept level, breakout level, or the day for EMA pullbacks). A market gets one live trade per direction and setup type at a time, with a 4-hour cooldown after it closes.
+- **Closing:** at the target, at the stop (at the worse of the stop and the price if it jumps through), or at market after 48 hours.
+- **Live tab:** each trade's P&L in dollars and R every second, a stop-to-target bar, and total open P&L.
+- **Results tab:** total closed P&L, win rate and average R, split by grade A, B and C, plus every closed trade.
+- **While the app is closed:** trades only open while the app is open and watching, but exits are still caught. On reopen, 15-minute candles fill the gap; a candle that touched both the stop and the target counts as the stop.
+- P&L is before fees and funding. Trades are stored on the phone (IndexedDB), not in the cloud.
+
 ## Data and limits
 
 - Market list, funding and volume: `metaAndAssetCtxs` per exchange, every 60 seconds.
 - Live prices: the `fastAssetCtxs` WebSocket stream (one subscription for every market, about one compressed frame a second, ~7 MB an hour). Falls back to REST `allMids` polling every 2 seconds if the stream drops.
 - Candles: `candleSnapshot` 4h, through a rate limiter capped at 800 weight a minute (Hyperliquid allows 1200 per IP, the rest is headroom for other Hyperliquid apps on the same connection). Cached in IndexedDB and refreshed after each 4h close.
+- Paper-trade catch-up: one 15m `candleSnapshot` per market with an open trade, only after the app was closed for more than 90 seconds.
 
 ## Develop
 
@@ -57,9 +70,10 @@ npm run dev     # serves on http://localhost:8080
 | File | What it does |
 |---|---|
 | `engine.js` | Pure grading engine: indicators, setups, scoring, thesis text |
-| `app.js` | Data loading, rate limiter, cache, live stream, list and detail UI |
+| `trades.js` | Pure paper-trade rules: opening, dedupe, exits, catch-up, stats |
+| `app.js` | Data loading, rate limiter, cache, live stream, paper-trade wiring, all screens |
 | `chart.js` | Canvas candle chart with zone, entry, stop and target |
 | `index.html` | Layout and styles |
-| `test/` | Engine tests on a live Hyperliquid snapshot (Dec 17, 2026) |
+| `test/` | Engine tests on a live Hyperliquid snapshot (Dec 17, 2026) and paper-trade tests |
 
 See `AGENTS.md` for the rules Claude and ChatGPT both follow when changing this repo.
