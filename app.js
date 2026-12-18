@@ -3,7 +3,8 @@
 // 4h candles load through a rate limiter, are cached in IndexedDB, and refresh when each 4h candle closes.
 import { analyze, thesis, fmtPrice, GRADES, H4, DAY, MIN_BARS } from './engine.js';
 import { drawChart } from './chart.js';
-import { newTrade, checkTick, checkBars, isTaken, shouldTake, stats, pnlAt } from './trades.js';
+import { newTrade, checkTick, checkBars, resolveFill, isTaken, shouldTake, stats, pnlAt } from './trades.js';
+import { replayGap, MAX_GAP } from './replay.js';
 
 const API = 'https://api.hyperliquid.xyz/info';
 const WS_URL = 'wss://api.hyperliquid.xyz/ws';
@@ -95,6 +96,19 @@ function idbAll(store = 'candles') {
   });
 }
 function idbPut(k, v, store = 'candles') { if (!db) return; try { db.transaction(store, 'readwrite').objectStore(store).put(v, k); } catch { /* quota */ } }
+function idbDel(k, store) { if (!db) return; try { db.transaction(store, 'readwrite').objectStore(store).delete(k); } catch { /* ignore */ } }
+
+// ---------- watch time (for replaying what the app missed) ----------
+const WATCH_KEY = 'hlswing.watch.v1';
+const REPLAY_MIN_GAP = 180e3; // shorter pauses (switching apps) aren't replayed; open trades' exits are still caught
+let watchedUntil = 0;
+function readWatch() { try { return JSON.parse(localStorage.getItem(WATCH_KEY) || 'null'); } catch { return null; } }
+function persistWatch() {
+  if (!watchedUntil) return;
+  const px = {};
+  for (const m of universe()) if (m.live > 0) px[m.coin] = m.live;
+  try { localStorage.setItem(WATCH_KEY, JSON.stringify({ at: watchedUntil, px })); } catch { /* ignore */ }
+}
 
 // ---------- paper trades ----------
 const T = new Map();  // id -> trade
@@ -114,12 +128,18 @@ function saveTrade(t) {
   const { catching, catchRetry, ...keep } = t;
   idbPut(t.id, keep, 'trades');
 }
+function removeTrade(t) {
+  T.delete(t.id);
+  TC.set(t.coin, tradesFor(t.coin).filter(x => x.id !== t.id));
+  idbDel(t.id, 'trades');
+}
+let replayed = [];
 const liveTrades = () => [...T.values()].filter(t => t.status === 'live');
 const priceFresh = (now = Date.now()) => now - lastMsg < 6000 || now - lastPollOk < 8000;
 
 // Open a paper trade when a C-or-better setup is in its entry zone and hasn't been taken.
 function maybeTake(m) {
-  if (!booted || !tradesReady || m.stale || !m.res?.ok || !priceFresh()) return;
+  if (!booted || !tradesReady || m.stale || m.replayFrom || !m.res?.ok || !priceFresh()) return;
   const now = Date.now();
   for (const s of m.res.setups) {
     if (!shouldTake(s) || isTaken(tradesFor(m.coin), m.coin, s, now)) continue;
@@ -135,28 +155,59 @@ function markGaps(now = Date.now()) {
   for (const t of T.values()) if (t.status === 'live' && !t.catching && now - t.checkedTo > 90e3) t.catching = true;
 }
 const M15 = 15 * 60e3;
-let catchingUp = false;
+let catchingUp = false, catchAgain = false, catchT = 0;
+function scheduleCatchUp() { clearTimeout(catchT); catchT = setTimeout(catchUp, 1500); }
 async function catchUp() {
-  if (catchingUp) return;
+  if (catchingUp) { catchAgain = true; return; }
   catchingUp = true;
   try {
     const groups = new Map();
     for (const t of T.values()) if (t.status === 'live' && t.catching) { const g = groups.get(t.coin) || []; g.push(t); groups.set(t.coin, g); }
     for (const [coin, list] of groups) {
       const now = Date.now();
-      const from = Math.max(Math.min(...list.map(t => t.checkedTo)) - M15, now - 3 * DAY);
+      const from = Math.max(Math.min(...list.map(t => t.fillFrom ?? t.checkedTo)) - M15, now - MAX_GAP);
       try {
         const raw = await post({ type: 'candleSnapshot', req: { coin, interval: '15m', startTime: from, endTime: now } }, 20 + Math.ceil((now - from) / M15 / 60));
         const bars = raw.map(b => ({ t: b.t, o: +b.o, h: +b.h, l: +b.l, c: +b.c }));
         for (const t of list) {
           delete t.catching; delete t.catchRetry;
-          const done = checkBars(t, bars, M15);
-          if (done) { saveTrade(done); closed.push(done); } else { t.checkedTo = now; saveTrade(t); }
+          let cur = t;
+          if (t.fillFrom != null) { // a trade the replay found: pin its fill first
+            cur = resolveFill(t, bars, M15);
+            if (!cur) { removeTrade(t); continue; }
+            replayed.push(cur);
+            if (cur.status === 'closed') { saveTrade(cur); continue; }
+          }
+          const done = checkBars(cur, bars, M15);
+          if (done) { saveTrade(done); if (t.fillFrom != null) replayed[replayed.length - 1] = done; else closed.push(done); }
+          else { cur.checkedTo = now; saveTrade(cur); }
         }
       } catch (e) { console.warn('catch-up', coin, e); for (const t of list) t.catchRetry = true; }
     }
-  } finally { catchingUp = false; }
+  } finally {
+    catchingUp = false;
+    if (catchAgain) { catchAgain = false; scheduleCatchUp(); }
+  }
   renderTrades();
+}
+
+// After a pause of 3+ minutes, every scanned market gets its missed candles replayed once fresh candles arrive.
+function startReplay(w) {
+  const now = Date.now();
+  if (!w?.at || now - w.at < REPLAY_MIN_GAP) return 0;
+  const from = Math.max(w.at, now - MAX_GAP);
+  let n = 0;
+  for (const m of universe()) { m.replayFrom = from; m.replayPx = w.px?.[m.coin] || 0; enqueue(m); n++; }
+  return n;
+}
+function runReplay(m, now) {
+  const from = m.replayFrom, px = m.replayPx;
+  delete m.replayFrom; delete m.replayPx;
+  let got = [];
+  try { got = replayGap({ coin: m.coin, dex: m.dex, name: m.name, ctx: m.ctx }, m.bars, from, now, px, tradesFor(m.coin), S.risk); }
+  catch (e) { console.warn('replay', m.coin, e); }
+  for (const t of got) { t.catching = true; saveTrade(t); }
+  if (got.length) scheduleCatchUp();
 }
 function persistLive() { for (const t of liveTrades()) saveTrade(t); }
 
@@ -221,7 +272,7 @@ function pump() {
     if (!m) break;
     fetching++;
     loadCandles(m)
-      .catch(e => { console.warn('candles', m.coin, e); m.failed = (m.failed || 0) + 1; if (m.failed < 3) setTimeout(() => enqueue(m), 30000); })
+      .catch(e => { console.warn('candles', m.coin, e); m.failed = (m.failed || 0) + 1; if (m.failed < 3) setTimeout(() => enqueue(m), 30000); else delete m.replayFrom; })
       .finally(() => { fetching--; updateScan(); pump(); });
   }
   updateScan();
@@ -239,6 +290,7 @@ async function loadCandles(m) {
   if (!fresh.length) throw new Error('no candles');
   m.bars = merge(keepOld ? m.bars : null, fresh);
   m.fetchedAt = now; m.stale = false; m.failed = 0;
+  if (m.replayFrom) runReplay(m, now);
   applyLive(m, now);
   analyzeOne(m);
   idbPut(m.coin, { at: now, b: m.bars.map(b => [b.t, b.o, b.h, b.l, b.c, b.v]) });
@@ -382,8 +434,9 @@ function tick() {
   const t = etClock.format(now) + ' ET';
   $('clock').textContent = mode === 'live' ? `Live · ${t}` : mode === 'polling' ? `Polling · ${t}` : mode === 'offline' ? 'Offline' : 'Connecting';
   tickN++;
-  if (tickN % 30 === 0) persistLive();
-  if (opened.length || closed.length) noticeTrades();
+  if (booted && priceFresh(now) && !document.hidden) watchedUntil = now;
+  if (tickN % 30 === 0) { persistLive(); persistWatch(); }
+  if (opened.length || closed.length || replayed.length) noticeTrades();
   if (S.tab === 'scr') { if (tickN % 15 === 0) render(); else patchAll(); }
   else if (S.tab === 'live') patchLive();
   updateBadge();
@@ -392,6 +445,11 @@ function tick() {
 
 function noticeTrades() {
   const parts = [];
+  if (replayed.length) {
+    const done = replayed.filter(t => t.status === 'closed').length;
+    parts.push(`${replayed.length} trade${replayed.length === 1 ? '' : 's'} filled while closed${done ? `, ${done} already finished` : ''}`);
+    replayed = [];
+  }
   if (closed.length === 1) { const c = closed[0]; parts.push(`${c.name} ${c.dir} ${c.outcome === 'target' ? 'hit target' : c.outcome === 'stop' ? 'stopped out' : 'closed at 48h'} ${money(c.pnl)}`); }
   else if (closed.length) parts.push(`${closed.length} trades closed ${money(closed.reduce((s, c) => s + c.pnl, 0))}`);
   if (opened.length === 1) { const o = opened[0]; parts.push(`Took ${o.name} ${o.dir} (${o.grade}) at ${fmtPrice(o.entry)}`); }
@@ -449,11 +507,12 @@ function patchLive() {
     const q = el._q;
     q.px.textContent = money(pnl); q.px.className = 'px num ' + signCls(pnl);
     q.chg.textContent = fmtR(r); q.chg.className = 'chg num ' + signCls(r);
-    q.l2.textContent = t.catching ? `${t.label} · checking candles` : `${t.label} · ${durShort(now - t.takenAt)} in · ${durShort(t.expiresAt - now)} left`;
+    const lab = (t.replayed ? '↺ ' : '') + t.label; // ↺ = filled while the app was closed
+    q.l2.textContent = t.catching ? `${lab} · checking candles` : `${lab} · ${durShort(now - t.takenAt)} in · ${durShort(t.expiresAt - now)} left`;
     const span = t.target - t.stop;
     el.style.setProperty('--e', ((t.entry - t.stop) / span * 100).toFixed(1) + '%');
     el.style.setProperty('--p', Math.min(100, Math.max(0, (px - t.stop) / span * 100)).toFixed(1) + '%');
-    el.setAttribute('aria-label', `${t.name} ${t.dir}, grade ${t.grade}, ${money(pnl)}, ${fmtR(r)}`);
+    el.setAttribute('aria-label', `${t.name} ${t.dir}, grade ${t.grade}, ${money(pnl)}, ${fmtR(r)}${t.replayed ? ', filled while the app was closed' : ''}`);
   }
   const lp = $('livePnl');
   lp.textContent = money(total); lp.className = 'num ' + signCls(total);
@@ -471,7 +530,7 @@ function renderResults() {
   $('resList').innerHTML = done.slice(0, 300).map(t => `<button class="row" data-id="${esc(t.id)}">
     <span class="g g${esc(t.grade)}">${esc(t.grade)}</span>
     <span><span class="l1"><span class="sym">${esc(t.name)}</span>${t.dex ? `<span class="dex">${esc(t.dex)}</span>` : ''}<span class="dir ${t.dir}">${t.dir.toUpperCase()}</span></span>
-    <span class="l2"><span class="oc ${t.outcome}">${OUTCOME[t.outcome]}</span> · ${esc(t.label)} · ${durShort(Date.now() - t.exitAt)} ago</span></span>
+    <span class="l2"><span class="oc ${t.outcome}">${OUTCOME[t.outcome]}</span> · ${t.replayed ? '↺ ' : ''}${esc(t.label)} · ${durShort(Date.now() - t.exitAt)} ago</span></span>
     <span class="right"><span class="px num ${signCls(t.pnl)}">${money(t.pnl)}</span><span class="chg num ${signCls(t.r)}">${fmtR(t.r)}</span></span></button>`).join('');
   $('resEmpty').hidden = done.length > 0;
 }
@@ -534,9 +593,10 @@ function patchTradeSheet() {
   E.pnl.textContent = money(pnl); E.pnl.className = 'big num ' + signCls(pnl);
   E.sub.textContent = `${fmtR(r)} · ${t.label} · score ${t.score} at entry`;
   const span = t.target - t.stop, prog = Math.min(100, Math.max(0, (px - t.stop) / span * 100));
+  const rep = t.replayed ? 'Filled while the app was closed, found by replaying the candles it missed. ' : '';
   E.status.textContent = live
-    ? `${t.catching ? 'Checking candles from while the app was closed. ' : ''}Price ${fmtPrice(px)}, ${prog.toFixed(0)}% of the way from stop to target. Closes at the target, the stop, or at market in ${dur(t.expiresAt - now)}.`
-    : `${OUTCOME[t.outcome]}: closed at ${fmtPrice(t.exit)} after ${dur(t.exitAt - t.takenAt)}.`;
+    ? `${rep}${t.catching ? 'Checking candles from while the app was closed. ' : ''}Price ${fmtPrice(px)}, ${prog.toFixed(0)}% of the way from stop to target. Closes at the target, the stop, or at market in ${dur(t.expiresAt - now)}.`
+    : `${rep}${OUTCOME[t.outcome]}: closed at ${fmtPrice(t.exit)} after ${dur(t.exitAt - t.takenAt)}.`;
   E.entry.textContent = fmtPrice(t.entry); E.entryD.textContent = live ? pct(px / t.entry - 1, 2) + ' now' : 'filled';
   E.stop.textContent = fmtPrice(t.stop); E.stopD.textContent = pct(t.stop / t.entry - 1, 2);
   E.target.textContent = fmtPrice(t.target); E.targetD.textContent = pct(t.target / t.entry - 1, 2);
@@ -845,15 +905,20 @@ function bindUI() {
   });
   document.addEventListener('keydown', e => { if (e.key === 'Escape') { if ($('settings').classList.contains('open')) closeSettings(); else if (openCoin) closeSheet(); } });
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) { persistLive(); try { ws?.close(); } catch { /* ignore */ } }
-    else { markGaps(); catchUp(); connectWS(); refreshCtx(false).then(() => { syncSubs(); tick(); }); }
+    if (document.hidden) { persistLive(); persistWatch(); try { ws?.close(); } catch { /* ignore */ } }
+    else {
+      markGaps(); catchUp();
+      if (booted) startReplay(readWatch());
+      connectWS(); refreshCtx(false).then(() => { syncSubs(); tick(); });
+    }
   });
-  window.addEventListener('pagehide', persistLive);
+  window.addEventListener('pagehide', () => { persistLive(); persistWatch(); });
   window.addEventListener('resize', () => { if (openCoin) patchSheet(); else if (openTradeId) patchTradeSheet(); });
 }
 
 // ---------- boot ----------
 async function boot() {
+  const lastWatch = readWatch(); // when the app last saw live prices, before this session overwrites it
   bindUI();
   render();
   connectWS(); // prices start streaming while markets and candles load
@@ -877,6 +942,7 @@ async function boot() {
     } else { applyLive(m); analyzeOne(m); }
   }
   await catchUp(); // trade outcomes first, then the candle refresh
+  startReplay(lastWatch); // replays each market as its fresh candles arrive
   for (const m of universe()) if (!m.bars || m.stale || (m.fetchedAt || 0) < cur) enqueue(m);
   lastBoundary = cur;
   syncSubs();

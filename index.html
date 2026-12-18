@@ -147,7 +147,7 @@ table.gt{width:100%;border-collapse:separate;border-spacing:0;background:var(--p
   </div>
   <div id="liveList" aria-label="Live paper trades"></div>
   <div class="empty" id="liveEmpty" hidden>No live trades yet. One opens automatically when a setup graded C or better reaches its entry.</div>
-  <p class="note">Paper trades open at the setup's entry, sized to your risk per trade, and close at the target, the stop, or at market after 48 hours. The bar runs from stop (red) to target (green); the white mark is price. P&amp;L is before fees and funding.</p>
+  <p class="note">Paper trades open at the setup's entry, sized to your risk per trade, and close at the target, the stop, or at market after 48 hours. ↺ marks a trade that filled while the app was closed, found by replaying the candles. The bar runs from stop (red) to target (green); the white mark is price. P&amp;L is before fees and funding.</p>
 </section>
 <section id="vRes" class="views" hidden>
   <div class="sum">
@@ -233,7 +233,7 @@ h3{font-size:13px;color:var(--dim);font-weight:700;margin:18px 0 8px}
     <p>Prices stream live every second. Candles load at about 30 markets a minute to stay under Hyperliquid's rate limit, then stay cached on this phone and refresh as each 4h candle closes. HIP-4 outcome markets are left out: they settle at 0 or 1, so chart setups don't apply.</p>
     <h3>How paper trades work</h3>
     <p>When a setup graded C or better reaches its entry, a paper trade opens at that price, sized so the stop loses your risk per trade. It moves to Live and leaves the screener, so a new setup can form on that market. Each setup is taken once, and a market gets one live trade per direction and setup type at a time. Trades close at the target, at the stop (at the worse price if it gaps through), or at market after 48 hours. Results show the outcome and the R and dollar P&amp;L, before fees and funding.</p>
-    <p>Trades open only while the app is open and watching. Exits are tracked even while it's closed: on reopen, 15-minute candles fill the gap, and a candle that touched both the stop and the target counts as the stop.</p>
+    <p>Nothing is missed while the app is closed. When you reopen it after 3 minutes or more, it replays the 4h candles it missed, grades each moment the way the live app would have, and takes any C-or-better setup whose entry was reached. 15-minute candles then pin the exact fill and check the stop and target from there. Those trades are marked ↺. Exits on trades that were already open are caught the same way. A candle that touched both the stop and the target counts as the stop.</p>
     <p class="num" id="setInfo"></p>
   </div>
 </section>

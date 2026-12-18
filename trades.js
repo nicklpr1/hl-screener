@@ -93,6 +93,24 @@ export function checkBars(t, bars, barMs) {
   return null;
 }
 
+// A replayed trade (found while the app was closed) knows only the 4h window its entry was reached in.
+// Find the first 15m candle in that window that reached the entry: that's the fill. Inside the fill candle only
+// the stop is checked (a target there may have printed before the fill). Returns null if the entry never filled.
+export function resolveFill(t, bars, barMs) {
+  const long = t.dir === 'long';
+  for (const b of bars) {
+    if (b.t + barMs <= t.fillFrom) continue;
+    if (b.t >= t.fillTo) break;
+    if (!(long ? b.l <= t.entry : b.h >= t.entry)) continue;
+    const at = Math.max(b.t, t.fillFrom);
+    const { fillFrom, fillTo, ...rest } = t;
+    const opened = { ...rest, takenAt: at, expiresAt: at + HOLD_MS, checkedTo: b.t + barMs };
+    if (long ? b.l <= t.stop : b.h >= t.stop) return closeTrade(opened, t.stop, at, 'stop');
+    return opened;
+  }
+  return null;
+}
+
 export function stats(list) {
   const s = { n: 0, wins: 0, pnl: 0, r: 0, targets: 0, stops: 0, timeouts: 0 };
   for (const t of list) {

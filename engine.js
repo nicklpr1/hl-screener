@@ -122,12 +122,12 @@ function findLong(x) {
     if (z) {
       const inZone = px <= z.hi + 0.1 * hATR;
       const q = (z.age <= 12 ? 6 : z.age <= 24 ? 4 : 2) + (z.size >= 0.5 ? 4 : z.size >= 0.25 ? 2 : 1) + (z.touched ? 0 : 3);
-      out.push(plan(x, { type: 'fvg', entry: inZone ? px : (z.lo + z.hi) / 2, stop: z.lo - 0.5 * hATR, inZone, zone: z, quality: q }));
+      out.push(plan(x, { type: 'fvg', entry: inZone ? px : (z.lo + z.hi) / 2, stop: z.lo - 0.5 * hATR, inZone, trigger: z.hi + 0.1 * hATR, zone: z, quality: q }));
     } else if (px > dEMA && px - dEMA <= 1.5 * dATR) {
       const zone = { lo: dEMA - 0.25 * dATR, hi: dEMA + 0.25 * dATR };
       const inZone = px <= zone.hi;
       const q = 7 + Math.round(clamp((dEMA - dEMA5) / dATR, 0, 1) * 3);
-      out.push(plan(x, { type: 'ema', entry: inZone ? px : dEMA, stop: zone.lo - 0.35 * dATR, inZone, zone, quality: q }));
+      out.push(plan(x, { type: 'ema', entry: inZone ? px : dEMA, stop: zone.lo - 0.35 * dATR, inZone, trigger: zone.hi, zone, quality: q }));
     }
   }
 
@@ -147,7 +147,7 @@ function findLong(x) {
       const inZone = px <= L + 0.4 * hATR;
       const strength = (B[k].c - L) / hATR;
       const q = (depth >= 0.25 && depth <= 1.5 ? 5 : 2) + (strength >= 0.25 ? 4 : 2) + sig;
-      out.push(plan(x, { type: 'sweep', entry: inZone ? px : L + 0.1 * hATR, stop: sweepLow - 0.25 * hATR, inZone, level: L, levelLabel: label, sweepLow, quality: q }));
+      out.push(plan(x, { type: 'sweep', entry: inZone ? px : L + 0.1 * hATR, stop: sweepLow - 0.25 * hATR, inZone, trigger: L + 0.4 * hATR, level: L, levelLabel: label, sweepLow, quality: q }));
       break;
     }
   }
@@ -167,7 +167,7 @@ function findLong(x) {
         const inZone = px <= level + 0.5 * hATR;
         const ext = (px - level) / hATR;
         const q = (vr >= 2 ? 6 : vr >= 1.5 ? 4 : 2) + (ext <= 0.5 ? 4 : ext <= 1 ? 2 : 0) + 3;
-        out.push(plan(x, { type: 'breakout', entry: inZone ? px : level + 0.2 * hATR, stop: level - hATR, inZone, level, levelLabel: 'the 20-day high', volRatio: vr, quality: q }));
+        out.push(plan(x, { type: 'breakout', entry: inZone ? px : level + 0.2 * hATR, stop: level - hATR, inZone, trigger: level + 0.5 * hATR, level, levelLabel: 'the 20-day high', volRatio: vr, quality: q }));
       }
     }
   }
@@ -235,7 +235,7 @@ function finish(s, x, dir, a) {
   };
   out.grade = gradeOf(out.score);
   if (dir === -1) {
-    out.entry = -s.entry; out.stop = -s.stop; out.target = -s.target;
+    out.entry = -s.entry; out.stop = -s.stop; out.target = -s.target; out.trigger = -s.trigger;
     if (s.zone) out.zone = { ...s.zone, lo: -s.zone.hi, hi: -s.zone.lo };
     out.level = neg(s.level); out.sweepLow = neg(s.sweepLow);
     out.targetLabel = swapHL(s.targetLabel); out.levelLabel = swapHL(s.levelLabel);

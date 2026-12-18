@@ -48,7 +48,7 @@ HIP-4 outcome markets are left out: they settle at 0 or 1, so chart setups don't
 - **Closing:** at the target, at the stop (at the worse of the stop and the price if it jumps through), or at market after 48 hours.
 - **Live tab:** each trade's P&L in dollars and R every second, a stop-to-target bar, and total open P&L.
 - **Results tab:** total closed P&L, win rate and average R, split by grade A, B and C, plus every closed trade.
-- **While the app is closed:** trades only open while the app is open and watching, but exits are still caught. On reopen, 15-minute candles fill the gap; a candle that touched both the stop and the target counts as the stop.
+- **While the app is closed:** nothing is missed. On reopen after 3+ minutes away, each scanned market's missed 4h candles are replayed one at a time, graded exactly as the live app would have at each moment, and any C-or-better setup whose entry was reached becomes a trade (marked ↺). 15-minute candles then pin the exact fill (inside the fill candle only the stop counts) and check the stop and target from there. Exits on trades that were already open are caught the same way; a candle that touched both the stop and the target counts as the stop. Replays cover up to 7 days.
 - P&L is before fees and funding. Trades are stored on the phone (IndexedDB), not in the cloud.
 
 ## Data and limits
@@ -56,7 +56,7 @@ HIP-4 outcome markets are left out: they settle at 0 or 1, so chart setups don't
 - Market list, funding and volume: `metaAndAssetCtxs` per exchange, every 60 seconds.
 - Live prices: the `fastAssetCtxs` WebSocket stream (one subscription for every market, about one compressed frame a second, ~7 MB an hour). Falls back to REST `allMids` polling every 2 seconds if the stream drops.
 - Candles: `candleSnapshot` 4h, through a rate limiter capped at 800 weight a minute (Hyperliquid allows 1200 per IP, the rest is headroom for other Hyperliquid apps on the same connection). Cached in IndexedDB and refreshed after each 4h close.
-- Paper-trade catch-up: one 15m `candleSnapshot` per market with an open trade, only after the app was closed for more than 90 seconds.
+- Paper-trade catch-up: one 15m `candleSnapshot` per market with an open or replayed trade, only after the app was away for more than 90 seconds. The replay itself reuses the 4h candles the app refreshes anyway.
 
 ## Develop
 
@@ -70,7 +70,8 @@ npm run dev     # serves on http://localhost:8080
 | File | What it does |
 |---|---|
 | `engine.js` | Pure grading engine: indicators, setups, scoring, thesis text |
-| `trades.js` | Pure paper-trade rules: opening, dedupe, exits, catch-up, stats |
+| `trades.js` | Pure paper-trade rules: opening, dedupe, exits, fills, catch-up, stats |
+| `replay.js` | Pure replay of missed time: finds the trades the app would have taken while closed |
 | `app.js` | Data loading, rate limiter, cache, live stream, paper-trade wiring, all screens |
 | `chart.js` | Canvas candle chart with zone, entry, stop and target |
 | `index.html` | Layout and styles |
