@@ -23,7 +23,8 @@
 *{box-sizing:border-box;min-width:0}
 html{-webkit-text-size-adjust:100%}
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Text","Inter","Segoe UI",Roboto,sans-serif;
-  -webkit-tap-highlight-color:transparent;overflow-x:clip;padding-bottom:env(safe-area-inset-bottom)}
+  -webkit-tap-highlight-color:transparent;overflow-x:clip;padding-bottom:calc(env(safe-area-inset-bottom) + 68px)}
+[hidden]{display:none!important}
 button,input,select{font:inherit;color:inherit}
 button{cursor:pointer}
 .num{font-variant-numeric:tabular-nums}
@@ -67,6 +68,7 @@ select{appearance:none;-webkit-appearance:none;background:var(--panel);border:1p
     <div class="live num" id="live" data-mode="connecting" aria-live="polite"><span class="dot"></span><span id="clock">Connecting</span></div>
     <button class="gear" id="openSettings" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg></button>
   </div>
+  <div id="scrCtl">
   <div class="ctl">
     <div class="seg" id="segType" role="group" aria-label="Market type">
       <button data-v="all" aria-pressed="true">All</button><button data-v="crypto" aria-pressed="false">Crypto</button><button data-v="hip3" aria-pressed="false">HIP-3</button>
@@ -83,6 +85,7 @@ select{appearance:none;-webkit-appearance:none;background:var(--panel);border:1p
   <input class="search" id="q" type="search" placeholder="Search a coin or stock" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Search">
   <div class="meta num"><span id="counts">Loading markets</span><span id="scanText"></span></div>
   <div class="scan" id="scanBar"><i></i></div>
+  </div>
 </header>
 
 <style>
@@ -96,7 +99,8 @@ main{padding:8px 10px 10px}
 .dex{font-size:11px;font-weight:700;color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:0 5px;line-height:17px}
 .dir{font-size:12px;font-weight:800}
 .dir.long{color:var(--long)}.dir.short{color:var(--short)}
-.l2{font-size:13px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.l2{display:block;font-size:13px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.alts button{gap:10px}.alts button>span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .st{font-weight:700}
 .st.in{color:var(--accent)}.st.near{color:var(--b)}.st.wait{color:var(--dim)}
 .right{text-align:right;white-space:nowrap}
@@ -108,14 +112,66 @@ main{padding:8px 10px 10px}
 .empty{color:var(--dim);text-align:center;padding:40px 20px;font-size:15px}
 .note{color:var(--faint);font-size:12.5px;padding:4px 16px 24px;line-height:1.5}
 </style>
+<section id="vScr">
 <main id="list" aria-label="Graded setups"></main>
 <div class="empty" id="empty" hidden></div>
-<p class="note">Grades rank setup quality from trend, funding, entry location, reward vs risk and liquidity. They are not win rates: log how A and B setups play out before sizing up. Live data from Hyperliquid's public API; nothing leaves your phone.</p>
+<p class="note">Grades rank setup quality from trend, funding, entry location, reward vs risk and liquidity. They are not win rates: the Results tab tracks how each grade actually plays out. Live data from Hyperliquid's public API; nothing leaves your phone.</p>
+</section>
 
 <style>
-.sheet{position:fixed;inset:0;z-index:20;background:var(--bg);overflow-y:auto;-webkit-overflow-scrolling:touch;transform:translateY(102%);transition:transform .28s cubic-bezier(.2,.8,.2,1);
+.views{padding:10px 10px 10px}
+.sum{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:14px 16px;margin:0 0 10px}
+.sum small{display:block;color:var(--dim);font-size:13px;font-weight:600}
+.sum b{display:block;font-size:34px;font-weight:800;letter-spacing:-.02em;line-height:1.1}
+.sumr{text-align:right;color:var(--dim);font-size:13.5px;line-height:1.5;white-space:nowrap}
+.prog{grid-column:1/-1;position:relative;height:6px;border-radius:3px;margin:4px 2px 2px;
+  background:linear-gradient(90deg,rgba(255,92,122,.45) 0,rgba(255,92,122,.45) var(--e,50%),rgba(47,209,135,.45) var(--e,50%),rgba(47,209,135,.45) 100%)}
+.prog i{position:absolute;top:-4px;left:var(--p,50%);width:4px;height:14px;border-radius:2px;background:var(--ink);transform:translateX(-50%);box-shadow:0 0 0 2px var(--panel)}
+.oc{font-weight:800}.oc.target{color:var(--long)}.oc.stop{color:var(--short)}.oc.time{color:var(--c)}
+table.gt{width:100%;border-collapse:separate;border-spacing:0;background:var(--panel);border:1px solid var(--line);border-radius:14px;margin:0 0 10px;font-size:14px}
+.gt th,.gt td{padding:9px 10px;text-align:right;border-bottom:1px solid var(--line)}
+.gt th:first-child,.gt td:first-child{text-align:left}
+.gt th{color:var(--dim);font-weight:600;font-size:12.5px}
+.gt tr:last-child td{border-bottom:0;font-weight:800}
+.tabs{position:fixed;left:0;right:0;bottom:0;z-index:10;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));background:rgba(13,28,36,.94);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);border-top:1px solid var(--line);padding:4px 8px calc(env(safe-area-inset-bottom) + 4px)}
+.tabs button{border:0;background:none;color:var(--faint);display:grid;justify-items:center;gap:1px;font-size:11.5px;font-weight:700;min-height:50px;position:relative;padding:5px 0 3px}
+.tabs svg{width:24px;height:24px}
+.tabs button[aria-current=page]{color:var(--ink)}
+.tabs button[aria-current=page] svg{color:var(--accent)}
+.badge{position:absolute;top:1px;left:calc(50% + 7px);background:var(--accent);color:#fff;font-style:normal;font-size:11px;font-weight:800;border-radius:9px;min-width:18px;height:18px;line-height:18px;padding:0 5px}
+</style>
+<section id="vLive" class="views" hidden>
+  <div class="sum">
+    <div><small>Open P&amp;L</small><b class="num" id="livePnl">+$0.00</b></div>
+    <div class="sumr num" id="liveSub">0 open trades</div>
+  </div>
+  <div id="liveList" aria-label="Live paper trades"></div>
+  <div class="empty" id="liveEmpty" hidden>No live trades yet. One opens automatically when a setup graded C or better reaches its entry.</div>
+  <p class="note">Paper trades open at the setup's entry, sized to your risk per trade, and close at the target, the stop, or at market after 48 hours. The bar runs from stop (red) to target (green); the white mark is price. P&amp;L is before fees and funding.</p>
+</section>
+<section id="vRes" class="views" hidden>
+  <div class="sum">
+    <div><small>Closed P&amp;L</small><b class="num" id="resPnl">+$0.00</b></div>
+    <div class="sumr num" id="resSub">0 trades</div>
+  </div>
+  <table class="gt num" aria-label="Results by grade">
+    <thead><tr><th>Grade</th><th>Trades</th><th>Win</th><th>Avg R</th><th>P&amp;L</th></tr></thead>
+    <tbody id="gradeRows"></tbody>
+  </table>
+  <div id="resList" aria-label="Closed paper trades"></div>
+  <div class="empty" id="resEmpty" hidden>No closed trades yet. A live trade lands here when it hits its target or stop, or after 48 hours.</div>
+</section>
+
+<nav class="tabs" id="tabs" aria-label="Sections">
+  <button data-tab="scr" aria-current="page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h10M4 18h6"/></svg><span>Screener</span></button>
+  <button data-tab="live"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>Live</span><i class="badge num" id="liveBadge" hidden></i></button>
+  <button data-tab="res"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 20V10M12 20V4M19 20v-7"/></svg><span>Results</span></button>
+</nav>
+
+<style>
+.sheet{position:fixed;inset:0;z-index:20;background:var(--bg);overflow-y:auto;-webkit-overflow-scrolling:touch;transform:translateY(102%);visibility:hidden;transition:transform .28s cubic-bezier(.2,.8,.2,1),visibility 0s .28s;
   padding:calc(env(safe-area-inset-top) + 8px) 0 calc(env(safe-area-inset-bottom) + 24px);overscroll-behavior:contain}
-.sheet.open{transform:none}
+.sheet.open{transform:none;visibility:visible;transition:transform .28s cubic-bezier(.2,.8,.2,1)}
 .sh{position:sticky;top:calc(-1 * env(safe-area-inset-top) - 8px);background:var(--bg);display:flex;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid var(--line);z-index:2}
 .back{border:1px solid var(--line);background:var(--panel);border-radius:12px;min-height:40px;padding:0 14px;font-weight:700}
 .sh .t{flex:1;font-weight:800;font-size:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -152,7 +208,7 @@ h3{font-size:13px;color:var(--dim);font-weight:700;margin:18px 0 8px}
 .set label{display:block;margin:14px 0 6px;color:var(--dim);font-size:14px;font-weight:600}
 .set input,.set select{width:100%;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 12px;font-size:16px;min-height:44px}
 .set p{color:var(--dim);font-size:14px;line-height:1.55}
-.toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 18px);transform:translate(-50%,24px);opacity:0;visibility:hidden;background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:12px 16px;font-weight:700;z-index:30;transition:transform .3s,opacity .3s,visibility .3s;max-width:92vw;box-shadow:0 10px 30px rgba(0,0,0,.4)}
+.toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 76px);transform:translate(-50%,24px);opacity:0;visibility:hidden;background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:12px 16px;font-weight:700;z-index:30;transition:transform .3s,opacity .3s,visibility .3s;max-width:92vw;box-shadow:0 10px 30px rgba(0,0,0,.4)}
 .toast.show{transform:translate(-50%,0);opacity:1;visibility:visible}
 </style>
 <section class="sheet" id="sheet" aria-modal="true" role="dialog" aria-labelledby="sheetTitle">
@@ -175,6 +231,9 @@ h3{font-size:13px;color:var(--dim);font-weight:700;margin:18px 0 8px}
     <h3>How grades work</h3>
     <p>Each market gets its best 1 to 2 day swing setup from 4h candles: a pullback into a 4h fair value gap or the daily 20 EMA in a trend, a sweep of a prior low or high that closes back inside, or a retest of a fresh 20-day breakout. The score adds trend strength (30), funding vs the normal 11% APR (15), entry location and setup quality (25), reward vs risk (15) and liquidity (10). A is 85+, B 75+, C 62+. A setup more than one 4h ATR from its entry can't be an A.</p>
     <p>Prices stream live every second. Candles load at about 30 markets a minute to stay under Hyperliquid's rate limit, then stay cached on this phone and refresh as each 4h candle closes. HIP-4 outcome markets are left out: they settle at 0 or 1, so chart setups don't apply.</p>
+    <h3>How paper trades work</h3>
+    <p>When a setup graded C or better reaches its entry, a paper trade opens at that price, sized so the stop loses your risk per trade. It moves to Live and leaves the screener, so a new setup can form on that market. Each setup is taken once, and a market gets one live trade per direction and setup type at a time. Trades close at the target, at the stop (at the worse price if it gaps through), or at market after 48 hours. Results show the outcome and the R and dollar P&amp;L, before fees and funding.</p>
+    <p>Trades open only while the app is open and watching. Exits are tracked even while it's closed: on reopen, 15-minute candles fill the gap, and a candle that touched both the stop and the target counts as the stop.</p>
     <p class="num" id="setInfo"></p>
   </div>
 </section>
