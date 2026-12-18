@@ -4,6 +4,8 @@ A phone-first web app that scans every liquid Hyperliquid perp, including HIP-3 
 
 It also paper-trades every setup graded C or better that reaches its entry, so the Live and Results tabs show how each grade actually performs.
 
+Every market shows what it is: its logo and full name in the lists, and an About card in its detail sheet with the fundamentals behind it.
+
 It is a screener only: no wallet, no keys, no real orders. Everything runs in your browser against Hyperliquid's public API.
 
 ## Use it on iPhone
@@ -51,12 +53,23 @@ HIP-4 outcome markets are left out: they settle at 0 or 1, so chart setups don't
 - **While the app is closed:** nothing is missed. On reopen after 3+ minutes away, each scanned market's missed 4h candles are replayed one at a time, graded exactly as the live app would have at each moment, and any C-or-better setup whose entry was reached becomes a trade (marked ↺). 15-minute candles then pin the exact fill (inside the fill candle only the stop counts) and check the stop and target from there. Exits on trades that were already open are caught the same way; a candle that touched both the stop and the target counts as the stop. Replays cover up to 7 days.
 - P&L is before fees and funding. Trades are stored on the phone (IndexedDB), not in the cloud.
 
+## What each asset is
+
+- **Lists:** each row has the market's logo (Hyperliquid's own icon, then CoinGecko or the company logo, then a monogram) and its full name after the ticker.
+- **Crypto:** market cap and rank, fully diluted value, circulating and max supply, 24h volume across exchanges, all-time high and low, 7-day, 30-day and 1-year change, categories, a short description and website links, all from CoinGecko. k-prefixed markets (kPEPE) trade 1,000 tokens; the card says so.
+- **Stocks:** what the company does, live market cap and P/E (shares and trailing EPS times the live Hyperliquid price), dividend yield, 52-week range, CEO, headquarters, employees and founding year. ETFs show fund size and yield. Non-US listings (SK hynix, Samsung, Tencent and others) show their home listing.
+- **Indices, commodities, FX, rates and crypto indices:** what the market tracks and its unit (for example gold per troy ounce, USD/JPY in yen per dollar, the 10-year yield in percent).
+- **Every market:** open interest, 24h volume, funding and max leverage on Hyperliquid, and which exchange lists it.
+
+`assets.js` holds the HIP-3 profiles and the CoinGecko id of every crypto perp. Descriptions are written for this app. Company figures are a snapshot dated in `ASOF`; market cap, P/E and yield are recomputed from the live price. New crypto listings are matched to CoinGecko at runtime by symbol and price (within 10%); new HIP-3 listings show Hyperliquid stats until someone adds a profile.
+
 ## Data and limits
 
 - Market list, funding and volume: `metaAndAssetCtxs` per exchange, every 60 seconds.
 - Live prices: the `fastAssetCtxs` WebSocket stream (one subscription for every market, about one compressed frame a second, ~7 MB an hour). Falls back to REST `allMids` polling every 2 seconds if the stream drops.
 - Candles: `candleSnapshot` 4h, through a rate limiter capped at 800 weight a minute (Hyperliquid allows 1200 per IP, the rest is headroom for other Hyperliquid apps on the same connection). Cached in IndexedDB and refreshed after each 4h close.
 - Paper-trade catch-up: one 15m `candleSnapshot` per market with an open or replayed trade, only after the app was away for more than 90 seconds. The replay itself reuses the 4h candles the app refreshes anyway.
+- Asset data: CoinGecko's public API, called from the phone. One `coins/markets` call covers every crypto perp every 10 minutes (paused for 2 minutes after a rate limit), plus one `coins/{id}` call per coin you open, cached for a week. Cached in localStorage so names and logos show instantly.
 
 ## Develop
 
@@ -73,8 +86,10 @@ npm run dev     # serves on http://localhost:8080
 | `trades.js` | Pure paper-trade rules: opening, dedupe, exits, fills, catch-up, stats |
 | `replay.js` | Pure replay of missed time: finds the trades the app would have taken while closed |
 | `app.js` | Data loading, rate limiter, cache, live stream, paper-trade wiring, all screens |
+| `assets.js` | Pure data: HIP-3 profiles (name, kind, description, company figures) and CoinGecko ids |
+| `info.js` | Pure helpers: asset names, logo sources and the About card's figures |
 | `chart.js` | Canvas candle chart with zone, entry, stop and target |
 | `index.html` | Layout and styles |
-| `test/` | Engine tests on a live Hyperliquid snapshot (Dec 17, 2026) and paper-trade tests |
+| `test/` | Engine tests on a live Hyperliquid snapshot (Dec 17, 2026), paper-trade, replay and asset-data tests |
 
 See `AGENTS.md` for the rules Claude and ChatGPT both follow when changing this repo.

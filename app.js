@@ -5,6 +5,7 @@ import { analyze, thesis, fmtPrice, GRADES, H4, DAY, MIN_BARS } from './engine.j
 import { drawChart } from './chart.js';
 import { newTrade, checkTick, checkBars, resolveFill, isTaken, shouldTake, stats, pnlAt } from './trades.js';
 import { replayGap, MAX_GAP } from './replay.js';
+import { about, assetName, logoSources, monogram, hueOf, cgIdOf, slimCg, slimInfo, unitOf, DEX_NAMES } from './info.js';
 
 const API = 'https://api.hyperliquid.xyz/info';
 const WS_URL = 'wss://api.hyperliquid.xyz/ws';
@@ -35,6 +36,7 @@ function saveSettings() { try { const { q, ...keep } = S; localStorage.setItem(S
 // ---------- state ----------
 const M = new Map(); // coin -> market
 let dexes = [''];
+const dexFull = {}; // dex -> display name
 let booted = false;
 let mode = 'connecting';
 
@@ -217,7 +219,7 @@ function upsertMarket(dex, u, c) {
   let m = M.get(coin);
   if (!m) { m = { coin, dex, name: coin.includes(':') ? coin.split(':')[1] : coin, bars: null, res: null, live: 0 }; M.set(coin, m); }
   m.meta = { maxLev: u.maxLeverage || 1, szDec: u.szDecimals ?? 2, isolated: !!u.onlyIsolated || /isolated|nocross/i.test(u.marginMode || ''), delisted: !!u.isDelisted };
-  m.ctx = { funding: +c.funding || 0, vol24: +c.dayNtlVlm || 0, impact: (c.impactPxs || []).map(Number), mark: +c.markPx, prevDay: +c.prevDayPx };
+  m.ctx = { funding: +c.funding || 0, vol24: +c.dayNtlVlm || 0, impact: (c.impactPxs || []).map(Number), mark: +c.markPx, prevDay: +c.prevDayPx, oi: +c.openInterest || 0, oracle: +c.oraclePx || 0 };
   const mid = seen.get(coin) || +c.midPx || +c.markPx;
   if (!(m.live > 0) && mid > 0) m.live = mid;
 }
@@ -227,7 +229,12 @@ const activeDexes = () => [...new Set(universe().map(m => m.dex))];
 
 let dexesOk = false, ctxOk = false;
 async function loadDexes() {
-  try { const pd = await post({ type: 'perpDexs' }); dexes = pd.map(d => (d ? d.name : '')); dexesOk = true; }
+  try {
+    const pd = await post({ type: 'perpDexs' });
+    dexes = pd.map(d => (d ? d.name : ''));
+    for (const d of pd) if (d) dexFull[d.name] = DEX_NAMES[d.name] || d.fullName || d.name;
+    dexesOk = true;
+  }
   catch (e) { console.warn('perpDexs', e); }
 }
 async function refreshCtx(all) {
@@ -247,7 +254,112 @@ async function periodic() {
   await refreshCtx(!ctxOk);
   syncSubs();
   for (const m of universe()) if (!m.bars && !pending.has(m.coin) && !(m.failed >= 3)) enqueue(m);
+  refreshCg();
   render();
+}
+
+// ---------- what each asset is ----------
+// HIP-3 profiles live in assets.js. Crypto market data comes from CoinGecko's public API, called from your phone:
+// one call every 10 minutes for every coin, plus one per coin you open (descriptions, cached for a week).
+const CG_API = 'https://api.coingecko.com/api/v3';
+const CG_KEY = 'hlswing.cg.v1', CGI_KEY = 'hlswing.cginfo.v1', CGX_KEY = 'hlswing.cgmap.v1';
+const CG_EVERY = 10 * 60e3;
+const CGD = new Map(); // CoinGecko id -> market data
+let cgAt = 0, cgBusy = false, cgPause = 0;
+let cgFound = {}; // coin -> { id, at } for coins listed after assets.js was written
+let cgInfo = {};  // CoinGecko id -> { at, d, cats, web, x, gen }
+const infoBusy = new Set();
+const cgIds = () => { const o = {}; for (const k in cgFound) if (cgFound[k].id) o[k] = cgFound[k].id; return o; };
+const cgOf = coin => CGD.get(cgIdOf(coin, cgIds())) || null;
+function loadCg() {
+  try { const c = JSON.parse(localStorage.getItem(CG_KEY) || 'null'); if (c?.rows) { for (const r of c.rows) CGD.set(r.id, r); cgAt = c.at || 0; } } catch { /* ignore */ }
+  try { cgFound = JSON.parse(localStorage.getItem(CGX_KEY) || '{}') || {}; } catch { cgFound = {}; }
+  try { cgInfo = JSON.parse(localStorage.getItem(CGI_KEY) || '{}') || {}; } catch { cgInfo = {}; }
+}
+async function cgGet(path) {
+  if (Date.now() < cgPause) throw new Error('CoinGecko rate limit, waiting');
+  const r = await fetch(CG_API + path, { headers: { accept: 'application/json' } });
+  if (r.status === 429) { cgPause = Date.now() + 120e3; throw new Error('CoinGecko rate limit'); }
+  if (!r.ok) throw new Error('CoinGecko HTTP ' + r.status);
+  return r.json();
+}
+// New Hyperliquid listings: find the CoinGecko coin with the same symbol and a price within 10%
+async function mapNewCoins() {
+  const now = Date.now(), todo = [];
+  for (const m of M.values()) {
+    if (m.dex || m.meta.delisted || cgIdOf(m.coin) || !(m.live > 0)) continue;
+    const f = cgFound[m.coin];
+    if (f && (f.id || now - f.at < 3 * DAY)) continue;
+    todo.push(m);
+  }
+  if (!todo.length) return;
+  const batch = todo.slice(0, 40);
+  const syms = [...new Set(batch.map(m => unitOf(m.coin).base.toLowerCase()))];
+  const rows = await cgGet(`/coins/markets?vs_currency=usd&per_page=250&symbols=${encodeURIComponent(syms.join(','))}`);
+  for (const m of batch) {
+    const { base, mult } = unitOf(m.coin), px = m.live / mult;
+    const hit = rows.filter(r => r.symbol?.toLowerCase() === base.toLowerCase() && r.current_price > 0)
+      .sort((a, b) => Math.abs(a.current_price / px - 1) - Math.abs(b.current_price / px - 1))[0];
+    cgFound[m.coin] = { id: hit && Math.abs(hit.current_price / px - 1) < 0.1 ? hit.id : '', at: now };
+  }
+  try { localStorage.setItem(CGX_KEY, JSON.stringify(cgFound)); } catch { /* ignore */ }
+}
+async function refreshCg(force = false) {
+  if (cgBusy || document.hidden || !ctxOk || (!force && Date.now() - cgAt < CG_EVERY)) return;
+  cgBusy = true;
+  try {
+    try { await mapNewCoins(); } catch (e) { console.warn('coingecko lookup', e.message); }
+    const ids = [...new Set(Object.values({ ...cgStatic(), ...cgIds() }))];
+    const rows = [];
+    for (let i = 0; i < ids.length; i += 250) {
+      rows.push(...await cgGet(`/coins/markets?vs_currency=usd&per_page=250&price_change_percentage=7d,30d,1y&ids=${encodeURIComponent(ids.slice(i, i + 250).join(','))}`));
+    }
+    if (!rows.length) return;
+    const keep = rows.map(slimCg);
+    CGD.clear();
+    for (const r of keep) CGD.set(r.id, r);
+    cgAt = Date.now();
+    try { localStorage.setItem(CG_KEY, JSON.stringify({ at: cgAt, rows: keep })); } catch { /* ignore */ }
+    refreshIdentity();
+  } catch (e) { console.warn('coingecko', e.message); } finally { cgBusy = false; }
+}
+const cgStatic = () => { const o = {}; for (const m of M.values()) { const id = cgIdOf(m.coin); if (id) o[m.coin] = id; } return o; };
+async function ensureInfo(id) {
+  const c = cgInfo[id];
+  if (!id || (c && Date.now() - c.at < 7 * DAY) || infoBusy.has(id)) return;
+  infoBusy.add(id);
+  try {
+    const d = await cgGet(`/coins/${encodeURIComponent(id)}?localization=false&tickers=false&market_data=false&community_data=false&developer_data=false&sparkline=false`);
+    cgInfo[id] = { at: Date.now(), ...slimInfo(d) };
+    const keys = Object.keys(cgInfo);
+    if (keys.length > 80) { keys.sort((a, b) => cgInfo[a].at - cgInfo[b].at); for (const k of keys.slice(0, keys.length - 80)) delete cgInfo[k]; }
+    try { localStorage.setItem(CGI_KEY, JSON.stringify(cgInfo)); } catch { /* ignore */ }
+  } catch (e) { console.warn('coin info', id, e.message); } finally { infoBusy.delete(id); }
+  if (openCoin || openTradeId) patchIdentity(true);
+}
+// Logo: Hyperliquid's icon first, then CoinGecko or the stock logo, then a monogram (see the error handler in bindUI)
+function logoHTML(coin, big = false) {
+  const src = logoSources(coin, cgOf(coin));
+  return `<span class="lg${big ? ' big' : ''}" style="--h:${hueOf(coin)}" aria-hidden="true"><b>${esc(monogram(coin))}</b><img alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" src="${esc(src[0])}" data-alt="${esc(src.slice(1).join(' '))}"></span>`;
+}
+function onLogoError(e) {
+  const img = e.target;
+  if (!(img instanceof HTMLImageElement) || !img.parentElement?.classList.contains('lg')) return;
+  const alts = (img.dataset.alt || '').split(' ').filter(Boolean);
+  if (alts.length) { img.dataset.alt = alts.slice(1).join(' '); img.src = alts[0]; } else img.remove();
+}
+// After CoinGecko data arrives: names in the lists, and logos that fell back to a monogram
+function refreshIdentity() {
+  for (const map of [rows, liveRows]) for (const el of map.values()) {
+    const coin = el.dataset.coin || T.get(el.dataset.id)?.coin;
+    if (!coin) continue;
+    const lg = el.querySelector('.lg');
+    if (lg && !lg.querySelector('img') && cgOf(coin)?.img) lg.outerHTML = logoHTML(coin);
+    const nm = el.querySelector('.nm');
+    if (nm) nm.textContent = assetName(coin, cgOf(coin));
+  }
+  if (S.tab === 'res') renderResults();
+  if (openCoin || openTradeId) patchIdentity(true);
 }
 
 // ---------- candles ----------
@@ -467,7 +579,7 @@ function renderTrades() {
 function updateBadge() { const n = liveTrades().length, b = $('liveBadge'); b.hidden = !n; b.textContent = n; }
 
 // ---------- Live and Results ----------
-const TROW_HTML = '<span class="g"></span><span><span class="l1"><span class="sym"></span><span class="dex"></span><span class="dir"></span></span><span class="l2"></span></span><span class="right"><span class="px num"></span><span class="chg num"></span></span>';
+const rowHTML = coin => `<span class="g"></span><span><span class="l1">${logoHTML(coin)}<span class="sym"></span><span class="dex"></span><span class="dir"></span><span class="nm"></span></span><span class="l2"></span></span><span class="right"><span class="px num"></span><span class="chg num"></span></span>`;
 const liveRows = new Map();
 function fillTradeRow(el, t) {
   const q = el._q || (el._q = { g: el.querySelector('.g'), sym: el.querySelector('.sym'), dex: el.querySelector('.dex'), dir: el.querySelector('.dir'), l2: el.querySelector('.l2'), px: el.querySelector('.px'), chg: el.querySelector('.chg'), prog: el.querySelector('.prog') });
@@ -475,6 +587,7 @@ function fillTradeRow(el, t) {
   q.sym.textContent = t.name;
   q.dex.textContent = t.dex; q.dex.hidden = !t.dex;
   q.dir.textContent = t.dir.toUpperCase(); q.dir.className = 'dir ' + t.dir;
+  const nm = el.querySelector('.nm'); if (nm) nm.textContent = assetName(t.coin, cgOf(t.coin));
   return q;
 }
 function renderLive() {
@@ -484,7 +597,7 @@ function renderLive() {
     let el = liveRows.get(t.id);
     if (!el) {
       el = document.createElement('button'); el.className = 'row'; el.dataset.id = t.id;
-      el.innerHTML = TROW_HTML + '<span class="prog"><i></i></span>';
+      el.innerHTML = rowHTML(t.coin) + '<span class="prog"><i></i></span>';
       liveRows.set(t.id, el);
       fillTradeRow(el, t);
     }
@@ -529,7 +642,7 @@ function renderResults() {
   $('gradeRows').innerHTML = ['A', 'B', 'C'].map(g => row(g, stats(done.filter(t => t.grade === g)))).join('') + row('All', all);
   $('resList').innerHTML = done.slice(0, 300).map(t => `<button class="row" data-id="${esc(t.id)}">
     <span class="g g${esc(t.grade)}">${esc(t.grade)}</span>
-    <span><span class="l1"><span class="sym">${esc(t.name)}</span>${t.dex ? `<span class="dex">${esc(t.dex)}</span>` : ''}<span class="dir ${t.dir}">${t.dir.toUpperCase()}</span></span>
+    <span><span class="l1">${logoHTML(t.coin)}<span class="sym">${esc(t.name)}</span>${t.dex ? `<span class="dex">${esc(t.dex)}</span>` : ''}<span class="dir ${t.dir}">${t.dir.toUpperCase()}</span><span class="nm">${esc(assetName(t.coin, cgOf(t.coin)))}</span></span>
     <span class="l2"><span class="oc ${t.outcome}">${OUTCOME[t.outcome]}</span> · ${t.replayed ? '↺ ' : ''}${esc(t.label)} · ${durShort(Date.now() - t.exitAt)} ago</span></span>
     <span class="right"><span class="px num ${signCls(t.pnl)}">${money(t.pnl)}</span><span class="chg num ${signCls(t.r)}">${fmtR(t.r)}</span></span></button>`).join('');
   $('resEmpty').hidden = done.length > 0;
@@ -547,6 +660,7 @@ function setTab(tab) {
 // ---------- trade sheet ----------
 let openTradeId = null;
 const TRADE_HTML = `
+<div class="who"><span data-k="whoLogo"></span><div class="whot"><b data-k="whoName"></b><small data-k="whoKind"></small></div></div>
 <div class="hero"><span class="g" data-k="g"></span><div><div class="big num" data-k="pnl"></div><div class="sub num" data-k="sub"></div></div></div>
 <div class="status" data-k="status"></div>
 <div class="plan">
@@ -564,6 +678,8 @@ const TRADE_HTML = `
 </div>
 <h3>Thesis at entry</h3>
 <p class="thesis" data-k="thesis"></p>
+<div data-k="aboutWrap"><h3 data-k="aboutH">About</h3><p class="desc" data-k="desc"></p><div class="chips" data-k="cats"></div><div class="size" data-k="stats"></div><div class="rng" data-k="range"></div>
+<h3>On Hyperliquid</h3><div class="size" data-k="hlStats"></div><div class="links" data-k="links"></div><p class="foot" data-k="foot"></p></div>
 <div class="acts"><button class="btn" data-k="market">Current setups</button><a class="btn pri" data-k="hl" target="_blank" rel="noopener">Open on Hyperliquid</a></div>`;
 
 function openTradeSheet(id) {
@@ -575,6 +691,7 @@ function openTradeSheet(id) {
   sheetEls = {};
   for (const el of body.querySelectorAll('[data-k]')) sheetEls[el.dataset.k] = el;
   sheetEls.hl.href = `https://app.hyperliquid.xyz/trade/${t.coin}`;
+  sheetEls.whoLogo.outerHTML = logoHTML(t.coin, true);
   sheetEls.market.hidden = !M.get(t.coin)?.res;
   sheetEls.market.addEventListener('click', () => openSheet(t.coin));
   $('sheet').classList.add('open'); $('sheet').scrollTop = 0;
@@ -584,6 +701,7 @@ function openTradeSheet(id) {
 function patchTradeSheet() {
   const t = T.get(openTradeId);
   if (!t || !sheetEls) return;
+  patchIdentity();
   const E = sheetEls, live = t.status === 'live', now = Date.now();
   const m = M.get(t.coin);
   const px = live ? (m?.live || t.entry) : t.exit;
@@ -612,9 +730,45 @@ function patchTradeSheet() {
   if (m?.bars) drawChart(E.chart, m.bars, { dir: t.dir, type: t.type, entry: t.entry, stop: t.stop, target: t.target, zone: t.zone, level: t.level });
 }
 
+// ---------- what it is: name line and About card ----------
+const infoFail = new Map(); // CoinGecko id -> when a description request last failed
+const cellsHTML = cs => cs.map(c => `<div class="cell"><small>${esc(c.l)}</small><b class="num${c.c ? ' ' + c.c : ''}">${esc(c.v)}</b>${c.s ? `<i>${esc(c.s)}</i>` : ''}</div>`).join('');
+const setHTML = (el, h, force) => { if (el && (force || el._h !== h)) { el.innerHTML = h; el._h = h; } };
+function patchIdentity(force = false) {
+  const E = sheetEls;
+  if (!E?.whoName) return;
+  const coin = openCoin || T.get(openTradeId)?.coin;
+  const m = coin && M.get(coin);
+  if (!m) { E.aboutWrap.hidden = true; return; }
+  const id = cgIdOf(coin, cgIds());
+  const info = id ? cgInfo[id] : null;
+  if (id && !info && !infoBusy.has(id) && Date.now() - (infoFail.get(id) || 0) > 300e3) {
+    ensureInfo(id).then(() => { if (!cgInfo[id]) infoFail.set(id, Date.now()); });
+  }
+  const a = about(m, cgOf(coin), info, dexFull[m.dex]);
+  E.whoName.textContent = a.title;
+  E.whoKind.textContent = [a.kind + (!m.dex && a.cats[0] ? ' · ' + a.cats[0] : ''), a.venue].filter(Boolean).join(' · ');
+  E.aboutWrap.hidden = false;
+  E.aboutH.textContent = 'About ' + a.title;
+  const desc = a.desc || (id && !info ? (infoBusy.has(id) ? 'Loading description…' : '') : '');
+  if (E.desc.textContent !== desc) E.desc.textContent = desc;
+  E.desc.hidden = !desc;
+  setHTML(E.cats, a.cats.map(c => `<span class="chip">${esc(c)}</span>`).join(''), force);
+  setHTML(E.stats, cellsHTML(a.cells) + (a.ret.length ? `<div class="tri">${cellsHTML(a.ret)}</div>` : ''), force);
+  E.stats.hidden = !a.cells.length;
+  const r = a.range;
+  setHTML(E.range, r ? `<div class="rl"><span>52-week range</span><span class="num">${esc(fmtPrice(r.lo))} to ${esc(fmtPrice(r.hi))}</span></div><div class="track"><i style="left:${((r.at ?? 0) * 100).toFixed(1)}%"></i></div>` : '', force);
+  E.range.hidden = !r;
+  setHTML(E.hlStats, cellsHTML(a.hl), force);
+  setHTML(E.links, a.links.map(l => `<a class="btn" href="${esc(l.u)}" target="_blank" rel="noopener noreferrer">${esc(l.t)}</a>`).join(''), force);
+  E.links.hidden = !a.links.length;
+  const foot = a.foot.join(' ');
+  if (E.foot.textContent !== foot) E.foot.textContent = foot;
+  E.foot.hidden = !foot;
+}
+
 // ---------- list ----------
 const rows = new Map();
-const ROW_HTML = '<span class="g"></span><span><span class="l1"><span class="sym"></span><span class="dex"></span><span class="dir"></span></span><span class="l2"></span></span><span class="right"><span class="px num"></span><span class="chg num"></span></span>';
 const minScore = () => (GRADES.find(g => g[0] === S.minGrade) || GRADES[2])[1];
 const passType = m => S.type === 'all' || (S.type === 'crypto' ? m.dex === '' : m.dex !== '');
 // The market's best setup for the side filter, skipping setups already taken as paper trades.
@@ -675,7 +829,10 @@ function render() {
   const keep = new Set();
   items.forEach((it, i) => {
     let el = rows.get(it.m.coin);
-    if (!el) { el = document.createElement('button'); el.className = 'row'; el.dataset.coin = it.m.coin; el.innerHTML = ROW_HTML; rows.set(it.m.coin, el); }
+    if (!el) {
+      el = document.createElement('button'); el.className = 'row'; el.dataset.coin = it.m.coin; el.innerHTML = rowHTML(it.m.coin); rows.set(it.m.coin, el);
+      el.querySelector('.nm').textContent = assetName(it.m.coin, cgOf(it.m.coin));
+    }
     patchRow(el, it.m, it.s);
     if (list.children[i] !== el) list.insertBefore(el, list.children[i] || null);
     keep.add(it.m.coin);
@@ -717,6 +874,7 @@ function updateScan() {
 // ---------- detail sheet ----------
 let openCoin = null, openKey = null, sheetEls = null;
 const SHEET_HTML = `
+<div class="who"><span data-k="whoLogo"></span><div class="whot"><b data-k="whoName"></b><small data-k="whoKind"></small></div></div>
 <div class="hero"><span class="g" data-k="g"></span><div><div class="big num" data-k="px"></div><div class="sub num" data-k="sub"></div></div></div>
 <div class="status" data-k="status"></div>
 <div class="plan">
@@ -740,6 +898,8 @@ const SHEET_HTML = `
 <h3>Thesis</h3>
 <p class="thesis" data-k="thesis"></p>
 <ul class="flags" data-k="flags"></ul>
+<div data-k="aboutWrap"><h3 data-k="aboutH">About</h3><p class="desc" data-k="desc"></p><div class="chips" data-k="cats"></div><div class="size" data-k="stats"></div><div class="rng" data-k="range"></div>
+<h3>On Hyperliquid</h3><div class="size" data-k="hlStats"></div><div class="links" data-k="links"></div><p class="foot" data-k="foot"></p></div>
 <div data-k="tradesWrap"><h3>Paper trades on this market</h3><div class="alts" data-k="trades"></div></div>
 <div data-k="altsWrap"><h3>Other setups on this market</h3><div class="alts" data-k="alts"></div></div>
 <div class="acts"><a class="btn" data-k="hl" target="_blank" rel="noopener">Open on Hyperliquid</a><button class="btn pri" data-k="copy">Copy plan</button></div>`;
@@ -760,6 +920,7 @@ function openSheet(coin) {
   sheetEls.alts.addEventListener('click', e => { const b = e.target.closest('[data-key]'); if (b) { openKey = b.dataset.key; patchSheet(); $('sheet').scrollTo({ top: 0, behavior: 'smooth' }); } });
   sheetEls.trades.addEventListener('click', e => { const b = e.target.closest('[data-id]'); if (b) openTradeSheet(b.dataset.id); });
   sheetEls.hl.href = `https://app.hyperliquid.xyz/trade/${m.coin}`;
+  sheetEls.whoLogo.outerHTML = logoHTML(m.coin, true);
   $('sheet').classList.add('open');
   $('sheet').scrollTop = 0;
   document.documentElement.style.overflow = 'hidden';
@@ -787,6 +948,7 @@ function patchSheet() {
   const m = M.get(openCoin);
   if (!m || !sheetEls) return;
   const E = sheetEls;
+  patchIdentity();
   let s = currentSetup(m);
   const gone = !s && openKey;
   const nowLive = gone && tradesFor(m.coin).some(t => t.status === 'live' && t.dir + t.type === openKey);
@@ -884,6 +1046,7 @@ function bindSeg(id, key) {
   });
 }
 function bindUI() {
+  document.addEventListener('error', onLogoError, true); // image errors don't bubble
   bindSeg('segType', 'type');
   bindSeg('segSide', 'side');
   const g = $('minGrade');
@@ -919,6 +1082,7 @@ function bindUI() {
 // ---------- boot ----------
 async function boot() {
   const lastWatch = readWatch(); // when the app last saw live prices, before this session overwrites it
+  loadCg();
   bindUI();
   render();
   connectWS(); // prices start streaming while markets and candles load
@@ -948,6 +1112,7 @@ async function boot() {
   syncSubs();
   booted = true;
   render();
+  refreshCg();
   setInterval(periodic, 60000);
 }
 boot();
