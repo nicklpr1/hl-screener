@@ -6,6 +6,7 @@ import { drawChart } from './chart.js';
 import { newTrade, checkTick, checkBars, resolveFill, isTaken, shouldTake, stats, pnlAt } from './trades.js';
 import { replayGap, MAX_GAP } from './replay.js';
 import { about, assetName, logoSources, monogram, hueOf, cgIdOf, slimCg, slimInfo, unitOf, DEX_NAMES } from './info.js';
+import { createTerminal } from './terminal.js';
 
 const API = 'https://api.hyperliquid.xyz/info';
 const WS_URL = 'wss://api.hyperliquid.xyz/ws';
@@ -214,10 +215,11 @@ function runReplay(m, now) {
 function persistLive() { for (const t of liveTrades()) saveTrade(t); }
 
 // ---------- markets ----------
-function upsertMarket(dex, u, c) {
+function upsertMarket(dex, u, c, ai) {
   const coin = u.name;
   let m = M.get(coin);
   if (!m) { m = { coin, dex, name: coin.includes(':') ? coin.split(':')[1] : coin, bars: null, res: null, live: 0 }; M.set(coin, m); }
+  m.ai = ai; // index in the exchange's market list: part of the asset number orders use
   m.meta = { maxLev: u.maxLeverage || 1, szDec: u.szDecimals ?? 2, isolated: !!u.onlyIsolated || /isolated|nocross/i.test(u.marginMode || ''), delisted: !!u.isDelisted };
   m.ctx = { funding: +c.funding || 0, vol24: +c.dayNtlVlm || 0, impact: (c.impactPxs || []).map(Number), mark: +c.markPx, prevDay: +c.prevDayPx, oi: +c.openInterest || 0, oracle: +c.oraclePx || 0 };
   const mid = seen.get(coin) || +c.midPx || +c.markPx;
@@ -242,7 +244,7 @@ async function refreshCtx(all) {
   for (const d of all ? dexes : activeDexes()) {
     try {
       const [meta, ctxs] = await post(d ? { type: 'metaAndAssetCtxs', dex: d } : { type: 'metaAndAssetCtxs' });
-      meta.universe.forEach((u, i) => { if (ctxs[i]) upsertMarket(d, u, ctxs[i]); });
+      meta.universe.forEach((u, i) => { if (ctxs[i]) upsertMarket(d, u, ctxs[i], i); });
     } catch (e) { ok = false; console.warn('ctx', d, e); }
   }
   if (all && ok && dexesOk) ctxOk = true;
@@ -255,6 +257,7 @@ async function periodic() {
   syncSubs();
   for (const m of universe()) if (!m.bars && !pending.has(m.coin) && !(m.failed >= 3)) enqueue(m);
   refreshCg();
+  term.periodic();
   render();
 }
 
@@ -465,6 +468,7 @@ function connectWS() {
     wsBackoff = 0;
     if (FAST) ws.send(JSON.stringify({ method: 'subscribe', subscription: { type: 'fastAssetCtxs' } }));
     else syncSubs();
+    term.onWsOpen();
     clearInterval(pinger);
     pinger = setInterval(() => { if (ws?.readyState === 1) ws.send('{"method":"ping"}'); }, 30000);
   };
@@ -475,12 +479,14 @@ function connectWS() {
       const data = msg.data; // decode in arrival order so an older frame never overwrites a newer price
       chain = chain.then(() => inflate(data)).then(applyFast).catch(err => console.warn('fastAssetCtxs', err));
     } else if (msg.channel === 'allMids' && msg.data?.mids) { lastMsg = Date.now(); applyMids(msg.data.mids); }
+    else term.onWsMessage(msg);
   };
   ws.onclose = () => {
     clearInterval(pinger); ws = null;
     if (!document.hidden) { wsBackoff = Math.min(wsBackoff + 1, 5); setTimeout(connectWS, 1000 * 2 ** wsBackoff); }
   };
 }
+const wsSend = obj => { if (ws?.readyState !== 1) return false; ws.send(JSON.stringify(obj)); return true; };
 function syncSubs() { // allMids fallback needs one subscription per exchange
   if (FAST || ws?.readyState !== 1) return;
   for (const d of activeDexes()) {
@@ -551,6 +557,7 @@ function tick() {
   if (opened.length || closed.length || replayed.length) noticeTrades();
   if (S.tab === 'scr') { if (tickN % 15 === 0) render(); else patchAll(); }
   else if (S.tab === 'live') patchLive();
+  term.tick();
   updateBadge();
   if (openCoin) patchSheet(); else if (openTradeId) patchTradeSheet();
 }
@@ -652,8 +659,8 @@ function setTab(tab) {
   S.tab = tab; saveSettings();
   for (const b of $('tabs').querySelectorAll('button')) { if (b.dataset.tab === tab) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); }
   $('vScr').hidden = tab !== 'scr'; $('scrCtl').hidden = tab !== 'scr';
-  $('vLive').hidden = tab !== 'live'; $('vRes').hidden = tab !== 'res';
-  if (tab === 'scr') render(); else if (tab === 'live') renderLive(); else renderResults();
+  $('vLive').hidden = tab !== 'live'; $('vRes').hidden = tab !== 'res'; $('vTrade').hidden = tab !== 'trade';
+  if (tab === 'scr') render(); else if (tab === 'live') renderLive(); else if (tab === 'res') renderResults(); else term.show();
   window.scrollTo(0, 0);
 }
 
@@ -680,7 +687,8 @@ const TRADE_HTML = `
 <p class="thesis" data-k="thesis"></p>
 <div data-k="aboutWrap"><h3 data-k="aboutH">About</h3><p class="desc" data-k="desc"></p><div class="chips" data-k="cats"></div><div class="size" data-k="stats"></div><div class="rng" data-k="range"></div>
 <h3>On Hyperliquid</h3><div class="size" data-k="hlStats"></div><div class="links" data-k="links"></div><p class="foot" data-k="foot"></p></div>
-<div class="acts"><button class="btn" data-k="market">Current setups</button><a class="btn pri" data-k="hl" target="_blank" rel="noopener">Open on Hyperliquid</a></div>`;
+<button class="btn pri wide xbtn" data-k="exec" hidden>Execute for real</button>
+<div class="acts"><button class="btn" data-k="market">Current setups</button><a class="btn" data-k="hl" target="_blank" rel="noopener">Open on Hyperliquid</a></div>`;
 
 function openTradeSheet(id) {
   const t = T.get(id);
@@ -694,6 +702,7 @@ function openTradeSheet(id) {
   sheetEls.whoLogo.outerHTML = logoHTML(t.coin, true);
   sheetEls.market.hidden = !M.get(t.coin)?.res;
   sheetEls.market.addEventListener('click', () => openSheet(t.coin));
+  sheetEls.exec.addEventListener('click', () => { if (sheetEls.exec._key) term.openExecute(t.coin, sheetEls.exec._key); });
   $('sheet').classList.add('open'); $('sheet').scrollTop = 0;
   document.documentElement.style.overflow = 'hidden';
   patchTradeSheet();
@@ -726,8 +735,22 @@ function patchTradeSheet() {
   E.end.textContent = etShort.format(live ? t.expiresAt : t.exitAt) + ' ET';
   E.endSub.textContent = live ? `${dur(t.expiresAt - now)} left` : `at ${fmtPrice(t.exit)}`;
   E.thesis.textContent = t.thesis || '';
+  setExec(E.exec, live ? (m?.res?.setups || []).find(x => x.dir + x.type === t.dir + t.type) : null, true);
   E.chart.hidden = !m?.bars;
   if (m?.bars) drawChart(E.chart, m.bars, { dir: t.dir, type: t.type, entry: t.entry, stop: t.stop, target: t.target, zone: t.zone, level: t.level });
+}
+
+// Execute button on a sheet: A and B setups only (C shows why it can't be sent)
+function setExec(btn, s, fromTrade = false) {
+  if (!btn) return;
+  btn.hidden = !s;
+  if (!s) { btn._key = null; return; }
+  const ok = term.canExecute(s);
+  btn._key = ok ? s.dir + s.type : null;
+  btn.disabled = !ok;
+  const t = ok ? `${fromTrade ? 'Execute for real' : 'Execute'}: ${s.grade} ${s.dir}${term.hasKey() ? '' : ' (set up in Trade)'}` : `Grade ${s.grade}: only A and B can be executed`;
+  if (btn.textContent !== t) btn.textContent = t;
+  btn.className = 'btn wide xbtn ' + (ok ? 'pri ' + s.dir : '');
 }
 
 // ---------- what it is: name line and About card ----------
@@ -757,7 +780,7 @@ function patchIdentity(force = false) {
   setHTML(E.stats, cellsHTML(a.cells) + (a.ret.length ? `<div class="tri">${cellsHTML(a.ret)}</div>` : ''), force);
   E.stats.hidden = !a.cells.length;
   const r = a.range;
-  setHTML(E.range, r ? `<div class="rl"><span>52-week range</span><span class="num">${esc(fmtPrice(r.lo))} to ${esc(fmtPrice(r.hi))}</span></div><div class="track"><i style="left:${((r.at ?? 0) * 100).toFixed(1)}%"></i></div>` : '', force);
+  setHTML(E.range, r ? `<div class="rl"><span>52-week range</span><span class="num">${esc(r.text)}</span></div><div class="track"><i style="left:${((r.at ?? 0) * 100).toFixed(1)}%"></i></div>` : '', force);
   E.range.hidden = !r;
   setHTML(E.hlStats, cellsHTML(a.hl), force);
   setHTML(E.links, a.links.map(l => `<a class="btn" href="${esc(l.u)}" target="_blank" rel="noopener noreferrer">${esc(l.t)}</a>`).join(''), force);
@@ -902,7 +925,8 @@ const SHEET_HTML = `
 <h3>On Hyperliquid</h3><div class="size" data-k="hlStats"></div><div class="links" data-k="links"></div><p class="foot" data-k="foot"></p></div>
 <div data-k="tradesWrap"><h3>Paper trades on this market</h3><div class="alts" data-k="trades"></div></div>
 <div data-k="altsWrap"><h3>Other setups on this market</h3><div class="alts" data-k="alts"></div></div>
-<div class="acts"><a class="btn" data-k="hl" target="_blank" rel="noopener">Open on Hyperliquid</a><button class="btn pri" data-k="copy">Copy plan</button></div>`;
+<button class="btn pri wide xbtn" data-k="exec" hidden>Execute</button>
+<div class="acts"><a class="btn" data-k="hl" target="_blank" rel="noopener">Open on Hyperliquid</a><button class="btn" data-k="copy">Copy plan</button></div>`;
 
 function openSheet(coin) {
   const m = M.get(coin);
@@ -917,6 +941,7 @@ function openSheet(coin) {
   ri.value = S.risk;
   ri.addEventListener('input', () => { const v = +ri.value; if (v > 0) { S.risk = v; saveSettings(); patchSheet(); } });
   sheetEls.copy.addEventListener('click', copyPlan);
+  sheetEls.exec.addEventListener('click', () => { if (sheetEls.exec._key) term.openExecute(m.coin, sheetEls.exec._key); });
   sheetEls.alts.addEventListener('click', e => { const b = e.target.closest('[data-key]'); if (b) { openKey = b.dataset.key; patchSheet(); $('sheet').scrollTo({ top: 0, behavior: 'smooth' }); } });
   sheetEls.trades.addEventListener('click', e => { const b = e.target.closest('[data-id]'); if (b) openTradeSheet(b.dataset.id); });
   sheetEls.hl.href = `https://app.hyperliquid.xyz/trade/${m.coin}`;
@@ -962,6 +987,7 @@ function patchSheet() {
   // static text (no ticking P&L) so the buttons aren't rebuilt under your finger every second
   const th = mine.map(t => `<button data-id="${esc(t.id)}"><span><b class="dir ${t.dir}">${t.dir.toUpperCase()}</b> ${esc(t.label)} · ${t.grade}</span><span class="num ${t.status === 'live' ? '' : signCls(t.r)}">${t.status === 'live' ? 'Live, tap for P&amp;L' : OUTCOME[t.outcome] + ' ' + fmtR(t.r)}</span></button>`).join('');
   if (E.trades._h !== th) { E.trades.innerHTML = th; E.trades._h = th; }
+  setExec(E.exec, s);
   if (!s) {
     E.g.textContent = '-'; E.g.className = 'g';
     E.status.textContent = m.stale ? 'Updating candles.' : nowLive ? 'This setup is now a live paper trade (below). No other setup on this market right now.' : 'No setup on this market right now.';
@@ -1066,7 +1092,14 @@ function bindUI() {
     for (const m of universe()) if (!m.bars || m.stale) enqueue(m);
     render();
   });
-  document.addEventListener('keydown', e => { if (e.key === 'Escape') { if ($('settings').classList.contains('open')) closeSettings(); else if (openCoin) closeSheet(); } });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    if ($('pinSheet').classList.contains('open')) $('pinCancel').click();
+    else if ($('xsheet').classList.contains('open')) $('xsheet').querySelector('[data-act=xcancel]')?.click();
+    else if ($('settings').classList.contains('open')) closeSettings();
+    else if (openCoin || openTradeId) closeSheet();
+  });
+  term.bind();
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) { persistLive(); persistWatch(); try { ws?.close(); } catch { /* ignore */ } }
     else {
@@ -1078,6 +1111,14 @@ function bindUI() {
   window.addEventListener('pagehide', () => { persistLive(); persistWatch(); });
   window.addEventListener('resize', () => { if (openCoin) patchSheet(); else if (openTradeId) patchTradeSheet(); });
 }
+
+// ---------- Trade tab ----------
+const term = createTerminal({
+  S, saveSettings, M, post, toast, esc, fmtPrice, usd, money, priceFresh, wsSend, openSheet,
+  dexes: () => dexes,
+  logoHTML,
+  assetName: coin => assetName(coin, cgOf(coin)),
+});
 
 // ---------- boot ----------
 async function boot() {
@@ -1094,6 +1135,7 @@ async function boot() {
   setTab(S.tab);
   await loadDexes();
   await refreshCtx(true);
+  term.syncSubs(); // open-order streams for every exchange, now that the exchange list is known
   const cur = Math.floor(Date.now() / H4) * H4;
   for (const [coin, v] of await idbAll()) {
     const m = M.get(coin);

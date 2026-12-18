@@ -6,7 +6,7 @@ It also paper-trades every setup graded C or better that reaches its entry, so t
 
 Every market shows what it is: its logo and full name in the lists, and an About card in its detail sheet with the fundamentals behind it.
 
-It is a screener only: no wallet, no keys, no real orders. Everything runs in your browser against Hyperliquid's public API.
+The **Trade** tab connects your Hyperliquid account through an API wallet, shows your balance, positions and orders live, and sends A and B setups as real orders in two taps: Execute, then Confirm. Everything runs in your browser against Hyperliquid's API; there is no server.
 
 ## Use it on iPhone
 
@@ -63,12 +63,30 @@ HIP-4 outcome markets are left out: they settle at 0 or 1, so chart setups don't
 
 `assets.js` holds the HIP-3 profiles and the CoinGecko id of every crypto perp. Descriptions are written for this app. Company figures are a snapshot dated in `ASOF`; market cap, P/E and yield are recomputed from the live price. New crypto listings are matched to CoinGecko at runtime by symbol and price (within 10%); new HIP-3 listings show Hyperliquid stats until someone adds a profile.
 
+## Trade tab: real orders
+
+**Setup, once:** on [app.hyperliquid.xyz/API](https://app.hyperliquid.xyz/API) create and authorize an API wallet (a short validity is safer). In the Trade tab paste your account address and the API wallet's private key, and pick a PIN of 6+ digits. The app checks with Hyperliquid that the key is an API wallet of that account, and refuses a wallet key (one that could withdraw).
+
+**How the key is kept:** encrypted on the phone twice, with your PIN (PBKDF2-SHA256, 600,000 rounds, AES-GCM) and with a device key the browser keeps and never reveals (non-extractable WebCrypto key in IndexedDB), so a copy of the stored data can't be guessed off the phone. Unlocking puts it in memory only. It locks after 15 minutes without trading or 2 minutes in the background, and 10 wrong PINs erase it. The key never leaves the phone; only signed orders do. An API wallet can trade but can't withdraw, and you can revoke it on Hyperliquid at any time.
+
+**Executing a setup** (A and B only; C stays screen-only):
+- *In zone:* a market order (IOC, fills within 1% or not at all), then a stop and a target on the whole position.
+- *Not yet in zone:* a resting limit at the entry with the stop and target attached; they start working once it fills completely.
+- Size: the stop loses your **risk per live trade** (separate from the paper-trade risk) plus about 0.09% fees. Margin is isolated, at your max leverage or lower, so liquidation sits beyond the stop. Stops and targets are market triggers with Hyperliquid's 10% slippage bound.
+- The confirm screen shows size, leverage, margin, stop and target in dollars after fees, R:R and liquidation. It blocks the order if the setup is gone or no longer A/B, prices aren't live, you already have a position or orders on that market, the order is under Hyperliquid's $10 minimum, the risk is over 10% of the account, or the margin isn't free.
+- Before signing, the app re-reads the market list to confirm the asset number still points at that market.
+
+**Account view:** balance and free margin (unified accounts read the spot USDC balance, standard accounts each exchange's balance), positions with live P&L, liquidation price, stop and target, and open orders. Close a position or cancel an order with two taps. A position without a stop is flagged, with an Add stop button that restores the setup's stop and target. Market and paper-trade sheets also have an Execute button.
+
+**Risks to know:** the encrypted key lives in Safari's storage for `nicklpr1.github.io`, which every GitHub Pages site on that account shares; only publish code you trust there. Anyone with your unlocked phone could trade (not withdraw). If the phone is lost, revoke the API wallet on Hyperliquid. HIP-3 markets can gap when their underlying market reopens, through a stop.
+
 ## Data and limits
 
 - Market list, funding and volume: `metaAndAssetCtxs` per exchange, every 60 seconds.
 - Live prices: the `fastAssetCtxs` WebSocket stream (one subscription for every market, about one compressed frame a second, ~7 MB an hour). Falls back to REST `allMids` polling every 2 seconds if the stream drops.
 - Candles: `candleSnapshot` 4h, through a rate limiter capped at 800 weight a minute (Hyperliquid allows 1200 per IP, the rest is headroom for other Hyperliquid apps on the same connection). Cached in IndexedDB and refreshed after each 4h close.
 - Paper-trade catch-up: one 15m `candleSnapshot` per market with an open or replayed trade, only after the app was away for more than 90 seconds. The replay itself reuses the 4h candles the app refreshes anyway.
+- Trade tab: account data streams over the same WebSocket (`allDexsClearinghouseState`, `spotState`, `openOrders` per exchange, `orderUpdates`). REST is used when the tab opens with stale data, after each action, and as a fallback when the stream is quiet for 30 seconds (`spotClearinghouseState` and `clearinghouseState` 2 weight each, `frontendOpenOrders` 20). Each order costs one `meta` read (20) and one to three `/exchange` calls.
 - Asset data: CoinGecko's public API, called from the phone. One `coins/markets` call covers every crypto perp every 10 minutes (paused for 2 minutes after a rate limit), plus one `coins/{id}` call per coin you open, cached for a week. Cached in localStorage so names and logos show instantly.
 
 ## Develop
@@ -88,8 +106,12 @@ npm run dev     # serves on http://localhost:8080
 | `app.js` | Data loading, rate limiter, cache, live stream, paper-trade wiring, all screens |
 | `assets.js` | Pure data: HIP-3 profiles (name, kind, description, company figures) and CoinGecko ids |
 | `info.js` | Pure helpers: asset names, logo sources and the About card's figures |
+| `hl.js` | Pure Hyperliquid order signing (msgpack, action hash, EIP-712, secp256k1), sizes, prices and order builders |
+| `vault.js` | The API wallet key encrypted on the device (PIN + device key) |
+| `terminal.js` | Trade tab: account stream, confirm screen, execution, close, cancel |
+| `vendor/noble.js` | @noble/curves and @noble/hashes (MIT), bundled once, not edited |
 | `chart.js` | Canvas candle chart with zone, entry, stop and target |
 | `index.html` | Layout and styles |
-| `test/` | Engine tests on a live Hyperliquid snapshot (Dec 17, 2026), paper-trade, replay and asset-data tests |
+| `test/` | Engine tests on a live Hyperliquid snapshot (Dec 17, 2026), paper-trade, replay, asset-data and signing tests (vectors from Hyperliquid's Python SDK) |
 
 See `AGENTS.md` for the rules Claude and ChatGPT both follow when changing this repo.

@@ -144,7 +144,7 @@ export function about(m, cg, info, dexFull) {
       if (p.sy) cell('SEC yield', p.sy.toFixed(2) + '%', '30-day');
       else if (p.dps) cell('Dividend yield', (f.yield * 100).toFixed(2) + '%', `$${p.dps.toFixed(2)} a year`);
     }
-    if (p.hi && p.lo) out.range = { lo: p.lo, hi: p.hi, at: f.range };
+    if (p.hi && p.lo) out.range = { lo: p.lo, hi: p.hi, at: f.range, text: `${price(p.lo)} to ${price(p.hi)}` };
     if (p.ceo) cell('CEO', p.ceo);
     if (p.hq) cell('Headquarters', p.hq);
     if (p.emp) cell('Employees', p.emp.toLocaleString('en-US'));
