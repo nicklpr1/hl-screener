@@ -1,0 +1,9 @@
+{
+  "name": "hl-screener",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node test/engine.test.mjs",
+    "dev": "python3 -m http.server 8080"
+  }
+}

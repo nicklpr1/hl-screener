@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>HL Swing</title>
+<meta name="description" content="Live Hyperliquid swing-setup screener: every liquid perp and HIP-3 market graded A to C with entry, stop, target and R:R.">
+<meta name="theme-color" content="#0d1c24">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="HL Swing">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-180.png">
+<link rel="manifest" href="manifest.webmanifest">
+<style>
+:root{
+  --bg:#0d1c24;--panel:#13262f;--panel2:#183039;--line:#24404b;--ink:#eaf3f6;--dim:#8ea7b1;--faint:#5d7883;
+  --accent:#e0218a;--long:#2fd187;--short:#ff5c7a;--a:#2fd187;--b:#4cc3ff;--c:#f5b544;--entry:#e9f2f5;
+  color-scheme:dark;
+}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+*{box-sizing:border-box;min-width:0}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 -apple-system,BlinkMacSystemFont,"SF Pro Text","Inter","Segoe UI",Roboto,sans-serif;
+  -webkit-tap-highlight-color:transparent;overflow-x:clip;padding-bottom:env(safe-area-inset-bottom)}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer}
+.num{font-variant-numeric:tabular-nums}
+:focus-visible{outline:2px solid var(--b);outline-offset:2px}
+</style>
+</head>
+<body>
+
+<style>
+.top{position:sticky;top:0;z-index:5;background:var(--bg);padding:calc(env(safe-area-inset-top) + 10px) 14px 8px;border-bottom:1px solid var(--line)}
+.r1{display:flex;align-items:center;gap:10px}
+.r1 h1{font-size:22px;line-height:1.1;margin:0;font-weight:800;letter-spacing:-.01em;flex:1}
+.r1 h1 span{color:var(--accent)}
+.live{display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--dim);background:var(--panel);border:1px solid var(--line);border-radius:999px;padding:5px 10px;white-space:nowrap}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--faint)}
+.live[data-mode=live] .dot{background:var(--long);box-shadow:0 0 0 0 rgba(47,209,135,.6);animation:pulse 2s infinite}
+.live[data-mode=polling] .dot{background:var(--c)}
+.live[data-mode=offline] .dot{background:var(--short)}
+@keyframes pulse{0%{box-shadow:0 0 0 0 rgba(47,209,135,.55)}70%{box-shadow:0 0 0 7px rgba(47,209,135,0)}100%{box-shadow:0 0 0 0 rgba(47,209,135,0)}}
+.gear{width:40px;height:40px;border-radius:12px;border:1px solid var(--line);background:var(--panel);display:grid;place-items:center}
+.gear svg{width:20px;height:20px}
+.ctl{display:flex;gap:8px;margin-top:10px;align-items:center}
+.seg{display:flex;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:3px;flex:1}
+.seg button{flex:1;border:0;background:none;border-radius:9px;padding:8px 6px;min-height:36px;font-size:14px;font-weight:600;color:var(--dim)}
+.seg button[aria-pressed=true]{background:var(--panel2);color:var(--ink);box-shadow:inset 0 0 0 1px var(--line)}
+.seg button[data-v=long][aria-pressed=true]{color:var(--long)}
+.seg button[data-v=short][aria-pressed=true]{color:var(--short)}
+select{appearance:none;-webkit-appearance:none;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:9px 28px 9px 12px;min-height:42px;font-size:16px;font-weight:600;
+  background-image:linear-gradient(45deg,transparent 50%,var(--dim) 50%),linear-gradient(135deg,var(--dim) 50%,transparent 50%);background-position:calc(100% - 15px) 18px,calc(100% - 10px) 18px;background-size:5px 5px;background-repeat:no-repeat}
+.search{width:100%;margin-top:10px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:9px 12px;font-size:16px;min-height:42px}
+.search::placeholder{color:var(--faint)}
+.meta{display:flex;justify-content:space-between;gap:10px;margin-top:8px;font-size:12.5px;color:var(--dim)}
+.meta b{color:var(--ink);font-weight:700}
+.scan{height:3px;background:var(--panel);border-radius:2px;margin-top:8px;overflow:hidden}
+.scan i{display:block;height:100%;width:0;background:var(--accent);transition:width .4s}
+.scan.done{visibility:hidden}
+</style>
+<header class="top">
+  <div class="r1">
+    <h1>HL <span>Swing</span></h1>
+    <div class="live num" id="live" data-mode="connecting" aria-live="polite"><span class="dot"></span><span id="clock">Connecting</span></div>
+    <button class="gear" id="openSettings" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg></button>
+  </div>
+  <div class="ctl">
+    <div class="seg" id="segType" role="group" aria-label="Market type">
+      <button data-v="all" aria-pressed="true">All</button><button data-v="crypto" aria-pressed="false">Crypto</button><button data-v="hip3" aria-pressed="false">HIP-3</button>
+    </div>
+  </div>
+  <div class="ctl">
+    <div class="seg" id="segSide" role="group" aria-label="Side">
+      <button data-v="both" aria-pressed="true">Both</button><button data-v="long" aria-pressed="false">Long</button><button data-v="short" aria-pressed="false">Short</button>
+    </div>
+    <select id="minGrade" aria-label="Minimum grade">
+      <option value="A">A only</option><option value="B">A and B</option><option value="C" selected>A to C</option>
+    </select>
+  </div>
+  <input class="search" id="q" type="search" placeholder="Search a coin or stock" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Search">
+  <div class="meta num"><span id="counts">Loading markets</span><span id="scanText"></span></div>
+  <div class="scan" id="scanBar"><i></i></div>
+</header>
+
+<style>
+main{padding:8px 10px 10px}
+.row{display:grid;grid-template-columns:44px minmax(0,1fr) auto;gap:10px;align-items:center;width:100%;text-align:left;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:10px 12px 10px 10px;margin:0 0 8px;min-height:64px}
+.row:active{background:var(--panel2)}
+.g{width:44px;height:44px;border-radius:12px;display:grid;place-items:center;font-size:22px;font-weight:800;background:var(--panel2);color:var(--faint)}
+.gA{background:rgba(47,209,135,.14);color:var(--a)}.gB{background:rgba(76,195,255,.13);color:var(--b)}.gC{background:rgba(245,181,68,.13);color:var(--c)}
+.l1{display:flex;align-items:baseline;gap:6px;white-space:nowrap;overflow:hidden}
+.sym{font-size:17px;font-weight:750;letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis}
+.dex{font-size:11px;font-weight:700;color:var(--dim);border:1px solid var(--line);border-radius:6px;padding:0 5px;line-height:17px}
+.dir{font-size:12px;font-weight:800}
+.dir.long{color:var(--long)}.dir.short{color:var(--short)}
+.l2{font-size:13px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.st{font-weight:700}
+.st.in{color:var(--accent)}.st.near{color:var(--b)}.st.wait{color:var(--dim)}
+.right{text-align:right;white-space:nowrap}
+.px{display:block;font-size:16px;font-weight:700;border-radius:6px;padding:0 3px;margin-right:-3px;transition:background .6s}
+.px.up{background:rgba(47,209,135,.22)}.px.dn{background:rgba(255,92,122,.22)}
+.chg{font-size:12.5px;font-weight:600}
+.pos{color:var(--long)}.neg{color:var(--short)}
+.none .sym{color:var(--dim)}
+.empty{color:var(--dim);text-align:center;padding:40px 20px;font-size:15px}
+.note{color:var(--faint);font-size:12.5px;padding:4px 16px 24px;line-height:1.5}
+</style>
+<main id="list" aria-label="Graded setups"></main>
+<div class="empty" id="empty" hidden></div>
+<p class="note">Grades rank setup quality from trend, funding, entry location, reward vs risk and liquidity. They are not win rates: log how A and B setups play out before sizing up. Live data from Hyperliquid's public API; nothing leaves your phone.</p>
+
+<style>
+.sheet{position:fixed;inset:0;z-index:20;background:var(--bg);overflow-y:auto;-webkit-overflow-scrolling:touch;transform:translateY(102%);transition:transform .28s cubic-bezier(.2,.8,.2,1);
+  padding:calc(env(safe-area-inset-top) + 8px) 0 calc(env(safe-area-inset-bottom) + 24px);overscroll-behavior:contain}
+.sheet.open{transform:none}
+.sh{position:sticky;top:calc(-1 * env(safe-area-inset-top) - 8px);background:var(--bg);display:flex;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid var(--line);z-index:2}
+.back{border:1px solid var(--line);background:var(--panel);border-radius:12px;min-height:40px;padding:0 14px;font-weight:700}
+.sh .t{flex:1;font-weight:800;font-size:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wrap{padding:12px 14px;max-width:720px;margin:0 auto}
+.hero{display:flex;align-items:center;gap:12px}
+.hero .g{width:58px;height:58px;font-size:30px;border-radius:16px}
+.hero .big{font-size:30px;font-weight:800;letter-spacing:-.02em;line-height:1.05}
+.hero .sub{font-size:13.5px;color:var(--dim)}
+.status{margin:12px 0 4px;padding:10px 12px;border-radius:12px;background:var(--panel);border:1px solid var(--line);font-size:14.5px}
+.plan{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:10px}
+.cell{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:9px 10px}
+.cell small{display:block;font-size:12px;color:var(--dim);font-weight:600}
+.cell b{display:block;font-size:17px;font-weight:750;margin-top:1px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cell i{display:block;font-style:normal;font-size:12px;color:var(--dim)}
+.cell.stop b{color:var(--short)}.cell.tgt b{color:var(--long)}
+.chart{width:100%;height:230px;display:block;margin-top:12px;background:var(--panel);border:1px solid var(--line);border-radius:14px}
+h3{font-size:13px;color:var(--dim);font-weight:700;margin:18px 0 8px}
+.size{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.riskin{display:flex;align-items:center;gap:8px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:6px 10px;grid-column:1/-1}
+.riskin label{color:var(--dim);font-size:14px;flex:1}
+.riskin input{width:110px;background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:8px 10px;font-size:16px;text-align:right}
+.bars .f{display:grid;grid-template-columns:minmax(0,1fr) 54px;gap:4px 10px;align-items:center;margin-bottom:8px;font-size:14px}
+.bars .track{grid-column:1/-1;height:7px;background:var(--panel2);border-radius:4px;overflow:hidden}
+.bars .track i{display:block;height:100%;background:var(--b);border-radius:4px}
+.bars .pen .track i{background:var(--short)}
+.bars .f span:nth-child(2){text-align:right;color:var(--dim)}
+.thesis{font-size:15px;line-height:1.55;margin:0}
+.flags{margin:10px 0 0;padding:0;list-style:none}
+.flags li{font-size:13.5px;color:var(--c);padding:8px 10px;border:1px solid rgba(245,181,68,.3);border-radius:10px;margin-bottom:6px;background:rgba(245,181,68,.06)}
+.alts button{display:flex;justify-content:space-between;width:100%;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-bottom:6px;min-height:44px;text-align:left}
+.acts{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:18px}
+.btn{display:grid;place-items:center;min-height:46px;border-radius:12px;border:1px solid var(--line);background:var(--panel);font-weight:700;text-decoration:none;color:var(--ink)}
+.btn.pri{background:var(--accent);border-color:var(--accent);color:#fff}
+.set label{display:block;margin:14px 0 6px;color:var(--dim);font-size:14px;font-weight:600}
+.set input,.set select{width:100%;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 12px;font-size:16px;min-height:44px}
+.set p{color:var(--dim);font-size:14px;line-height:1.55}
+.toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 18px);transform:translate(-50%,24px);opacity:0;visibility:hidden;background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:12px 16px;font-weight:700;z-index:30;transition:transform .3s,opacity .3s,visibility .3s;max-width:92vw;box-shadow:0 10px 30px rgba(0,0,0,.4)}
+.toast.show{transform:translate(-50%,0);opacity:1;visibility:visible}
+</style>
+<section class="sheet" id="sheet" aria-modal="true" role="dialog" aria-labelledby="sheetTitle">
+  <div class="sh"><button class="back" id="closeSheet">Close</button><div class="t" id="sheetTitle"></div></div>
+  <div class="wrap" id="sheetBody"></div>
+</section>
+
+<section class="sheet" id="settings" aria-modal="true" role="dialog" aria-labelledby="setTitle">
+  <div class="sh"><button class="back" id="closeSettings">Done</button><div class="t" id="setTitle">Settings</div></div>
+  <div class="wrap set">
+    <label for="setRisk">Risk per trade ($)</label>
+    <input id="setRisk" type="number" inputmode="decimal" min="1" step="1">
+    <label for="setVol">Markets to scan (24h volume)</label>
+    <select id="setVol">
+      <option value="1000000">Over $1M (most markets, slower first load)</option>
+      <option value="3000000">Over $3M</option>
+      <option value="5000000">Over $5M</option>
+      <option value="10000000">Over $10M (fastest)</option>
+    </select>
+    <h3>How grades work</h3>
+    <p>Each market gets its best 1 to 2 day swing setup from 4h candles: a pullback into a 4h fair value gap or the daily 20 EMA in a trend, a sweep of a prior low or high that closes back inside, or a retest of a fresh 20-day breakout. The score adds trend strength (30), funding vs the normal 11% APR (15), entry location and setup quality (25), reward vs risk (15) and liquidity (10). A is 85+, B 75+, C 62+. A setup more than one 4h ATR from its entry can't be an A.</p>
+    <p>Prices stream live every second. Candles load at about 30 markets a minute to stay under Hyperliquid's rate limit, then stay cached on this phone and refresh as each 4h candle closes. HIP-4 outcome markets are left out: they settle at 0 or 1, so chart setups don't apply.</p>
+    <p class="num" id="setInfo"></p>
+  </div>
+</section>
+<div class="toast" id="toast" role="status"></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+{
+  "name": "HL Swing Screener",
+  "short_name": "HL Swing",
+  "description": "Live Hyperliquid swing-setup screener with A to C grades.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0d1c24",
+  "theme_color": "#0d1c24",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
