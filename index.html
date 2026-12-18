@@ -2,6 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://app.hyperliquid.xyz https://coin-images.coingecko.com https://assets.coingecko.com https://financialmodelingprep.com; connect-src 'self' https://api.hyperliquid.xyz wss://api.hyperliquid.xyz https://api.coingecko.com; manifest-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>HL Swing</title>
 <meta name="description" content="Live Hyperliquid swing-setup screener: every liquid perp and HIP-3 market graded A to C with entry, stop, target and R:R.">
@@ -138,7 +140,7 @@ table.gt{width:100%;border-collapse:separate;border-spacing:0;background:var(--p
 .gt th:first-child,.gt td:first-child{text-align:left}
 .gt th{color:var(--dim);font-weight:600;font-size:12.5px}
 .gt tr:last-child td{border-bottom:0;font-weight:800}
-.tabs{position:fixed;left:0;right:0;bottom:0;z-index:10;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));background:rgba(13,28,36,.94);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);border-top:1px solid var(--line);padding:4px 8px calc(env(safe-area-inset-bottom) + 4px)}
+.tabs{position:fixed;left:0;right:0;bottom:0;z-index:10;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));background:rgba(13,28,36,.94);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);border-top:1px solid var(--line);padding:4px 8px calc(env(safe-area-inset-bottom) + 4px)}
 .tabs button{border:0;background:none;color:var(--faint);display:grid;justify-items:center;gap:1px;font-size:11.5px;font-weight:700;min-height:50px;position:relative;padding:5px 0 3px}
 .tabs svg{width:24px;height:24px}
 .tabs button[aria-current=page]{color:var(--ink)}
@@ -167,10 +169,13 @@ table.gt{width:100%;border-collapse:separate;border-spacing:0;background:var(--p
   <div class="empty" id="resEmpty" hidden>No closed trades yet. A live trade lands here when it hits its target or stop, or after 48 hours.</div>
 </section>
 
+<section id="vTrade" class="views" hidden aria-label="Trade"></section>
+
 <nav class="tabs" id="tabs" aria-label="Sections">
   <button data-tab="scr" aria-current="page"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h10M4 18h6"/></svg><span>Screener</span></button>
   <button data-tab="live"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>Live</span><i class="badge num" id="liveBadge" hidden></i></button>
   <button data-tab="res"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 20V10M12 20V4M19 20v-7"/></svg><span>Results</span></button>
+  <button data-tab="trade"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></svg><span>Trade</span></button>
 </nav>
 
 <style>
@@ -227,6 +232,45 @@ h3{font-size:13px;color:var(--dim);font-weight:700;margin:18px 0 8px}
 .set label{display:block;margin:14px 0 6px;color:var(--dim);font-size:14px;font-weight:600}
 .set input,.set select{width:100%;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 12px;font-size:16px;min-height:44px}
 .set p{color:var(--dim);font-size:14px;line-height:1.55}
+.btn.sm{min-height:36px;padding:0 12px;font-size:13.5px;border-radius:10px}
+.btn.wide{width:100%;margin-top:12px}
+.btn.danger{background:rgba(255,92,122,.18);border-color:var(--short);color:var(--short)}
+.btn.pri.long{background:var(--long);border-color:var(--long);color:#05241a}
+.btn.pri.short{background:var(--short);border-color:var(--short);color:#2a0710}
+.btn:disabled{opacity:.4;filter:grayscale(1);cursor:not-allowed}
+.xbtn{margin-top:18px}
+.xbtn+.acts{margin-top:8px}
+.trow,.prow,.orow{cursor:default}
+.prow,.orow{grid-template-columns:minmax(0,1fr) auto}
+.trow .right,.prow .right,.orow .right{display:grid;justify-items:end;gap:6px}
+.pbtns{display:flex;gap:6px}
+.warn{display:block;color:var(--short);font-size:12.5px;font-weight:700;margin-top:3px}
+.acct{align-items:center}
+.acct b{font-size:30px}
+.tline{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:13px;color:var(--dim);margin:-2px 2px 4px}
+.tline span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.empty.sm{padding:10px 4px;font-size:14px;text-align:left}
+.tnote{padding:8px 2px 0}
+.tset{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:14px 14px 16px}
+.tset h2{margin:0 0 6px;font-size:20px}
+.tset p,.tset li{font-size:14.5px;line-height:1.5;color:var(--ink)}
+.tset ol{padding-left:20px;margin:8px 0}
+.tset a{color:var(--b)}
+.tset label{display:block;margin:12px 0 5px;color:var(--dim);font-size:13.5px;font-weight:600}
+.tset input{width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:10px 12px;font-size:16px;min-height:44px}
+.err{color:var(--short);font-size:14px;font-weight:600;margin:10px 0 0;min-height:0}
+.err:empty{display:none}
+.xres{margin:12px 0 0;padding:10px 12px;border-radius:12px;font-weight:700;font-size:14.5px;border:1px solid var(--line)}
+.xres.good{border-color:var(--long);color:var(--long);background:rgba(47,209,135,.08)}
+.xres.bad{border-color:var(--short);color:var(--short);background:rgba(255,92,122,.08)}
+.flags:empty{display:none}
+#xProblems li{color:var(--short);border-color:rgba(255,92,122,.35);background:rgba(255,92,122,.07)}
+.pin{position:fixed;inset:0;z-index:40;background:rgba(5,12,16,.7);display:grid;place-items:center;padding:20px;visibility:hidden;opacity:0;transition:opacity .2s,visibility .2s}
+.pin.open{visibility:visible;opacity:1}
+.pinbox{width:min(360px,100%);background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:18px}
+.pinbox h2{margin:0 0 6px;font-size:19px}
+.pinbox p{color:var(--dim);font-size:14px;line-height:1.5;margin:0 0 10px}
+.pinbox input{width:100%;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:12px;font-size:22px;letter-spacing:.3em;text-align:center}
 .toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom) + 76px);transform:translate(-50%,24px);opacity:0;visibility:hidden;background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:12px 16px;font-weight:700;z-index:30;transition:transform .3s,opacity .3s,visibility .3s;max-width:92vw;box-shadow:0 10px 30px rgba(0,0,0,.4)}
 .toast.show{transform:translate(-50%,0);opacity:1;visibility:visible}
 </style>
@@ -256,6 +300,19 @@ h3{font-size:13px;color:var(--dim);font-weight:700;margin:18px 0 8px}
     <p class="num" id="setInfo"></p>
   </div>
 </section>
+<section class="sheet" id="xsheet" aria-modal="true" role="dialog" aria-labelledby="xTitle">
+  <div class="sh"><button class="back" data-act="xcancel">Cancel</button><div class="t" id="xTitle">Confirm order</div></div>
+  <div class="wrap" id="xBody"></div>
+</section>
+<div class="pin" id="pinSheet" role="dialog" aria-modal="true" aria-labelledby="pinTitle">
+  <div class="pinbox">
+    <h2 id="pinTitle">Unlock trading</h2>
+    <p>Enter your PIN to sign orders with your API wallet. Trading locks again after 15 minutes idle or 2 minutes in the background.</p>
+    <input id="pinIn" type="password" inputmode="numeric" autocomplete="off" aria-label="PIN">
+    <p class="err" id="pinErr"></p>
+    <div class="acts"><button class="btn" id="pinCancel">Cancel</button><button class="btn pri" id="pinGo">Unlock</button></div>
+  </div>
+</div>
 <div class="toast" id="toast" role="status"></div>
 
 <script type="module" src="app.js"></script>
