@@ -5,6 +5,8 @@
 // - a setup graded C or better already in its entry zone when a candle opened, filled at that open, or
 // - a setup whose entry (trigger) price was reached inside a candle, filled at the first price where the
 //   live app would have seen it "In zone" and graded C or better.
+// A market counts only if its volume at that moment (from the candles, not today's figure) cleared the user's
+// minimum: a market that got busy because it moved wasn't on the live app's list before the move.
 // Each returned trade carries fillFrom/fillTo (the window its entry was reached in); trades.resolveFill
 // later pins the exact fill on 15m candles and drops it if the entry never actually printed.
 import { analyze, thesis, H4, MIN_BARS } from './engine.js';
@@ -12,7 +14,14 @@ import { newTrade, isTaken, shouldTake, setupKey } from './trades.js';
 
 export const MAX_GAP = 7 * 864e5;
 
-export function replayGap(mkt, bars, from, until, startPx, existing, riskUsd) {
+// Dollar volume over the 24 hours of candles before bars[i]. Within about 10% of the exchange's own figure.
+export function volumeAt(bars, i) {
+  let v = 0;
+  for (let j = Math.max(0, i - 6); j < i; j++) v += bars[j].v * bars[j].c;
+  return v;
+}
+
+export function replayGap(mkt, bars, from, until, startPx, existing, riskUsd, minVol = 0) {
   const out = [], seen = [...existing];
   const i0 = bars.findIndex(b => b.t + H4 > from);
   if (i0 < 0) return out;
@@ -22,8 +31,10 @@ export function replayGap(mkt, bars, from, until, startPx, existing, riskUsd) {
     const sliceStart = Math.max(b.t, from), sliceEnd = Math.min(b.t + H4, until);
     const first = b.t < from; // the app watched the start of this candle
     const p0 = first && startPx > 0 ? startPx : b.o;
-    const hist = bars.slice(0, i);
-    const at = px => analyze({ ...mkt, bars: [...hist, { t: b.t, o: b.o, h: Math.max(b.o, p0, px), l: Math.min(b.o, p0, px), c: px, v: 0 }], price: px });
+    const vol24 = volumeAt(bars, i);
+    if (vol24 < minVol) continue;
+    const hist = bars.slice(0, i), then = { ...mkt, ctx: { ...mkt.ctx, vol24 } };
+    const at = px => analyze({ ...then, bars: [...hist, { t: b.t, o: b.o, h: Math.max(b.o, p0, px), l: Math.min(b.o, p0, px), c: px, v: 0 }], price: px });
     const r0 = at(p0);
     if (!r0.ok) continue;
     // Some setups only become valid as price moves inside the candle (at the open the stop was still too wide, say).
@@ -45,8 +56,11 @@ export function replayGap(mkt, bars, from, until, startPx, existing, riskUsd) {
         // this setup is in zone and graded C or better. Either can start or stop being true along the way (the stop
         // is too far for a swing near the top of a zone; the score rises as R:R improves), so check every step.
         const long = s.dir === 'long', step = 0.05 * r0.hATR;
-        const to = end ?? (long ? b.l : b.h), start = end != null || s.inZone ? p0 : s.trigger;
-        if (end == null && (long ? start < to : start > to)) continue; // price never got there in this candle
+        // Usually price still has to come to the entry (down to it for a long). If it's already past the entry and out
+        // of the zone, the live app takes the setup only if price comes back, so walk the other way from where price is.
+        const past = end == null && !s.inZone && (long ? p0 < s.trigger : p0 > s.trigger);
+        const to = end ?? (long !== past ? b.l : b.h), start = end != null || s.inZone || past ? p0 : s.trigger;
+        if (end == null && !past && (long ? start < to : start > to)) continue; // price never got there in this candle
         const key = setupKey(mkt.coin, s, sliceStart);
         const n = Math.min(80, Math.floor(Math.abs(start - to) / step)), way = to < start ? -step : step;
         const prices = Array.from({ length: n + 1 }, (_, k) => start + k * way);

@@ -1,7 +1,7 @@
 // Replay tests: trades the app would have taken while it was closed. Run with: npm test
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { replayGap } from '../replay.js';
+import { replayGap, volumeAt } from '../replay.js';
 import { resolveFill, checkBars, newTrade, MIN_TAKE_SCORE } from '../trades.js';
 import { H4, DAY, BASE_FUNDING_HR } from '../engine.js';
 
@@ -37,6 +37,30 @@ test('resolveFill: the stop in the fill candle closes it, a target there is igno
 test('resolveFill: no fill when 15m candles never reach the entry', () => {
   const t = { ...newTrade({ coin: 'BTC', name: 'BTC' }, { dir: 'short', type: 'sweep', label: 'Sweep & reject', grade: 'A', score: 88, entry: 100, stop: 104, target: 92, level: 102 }, T0, 25), fillFrom: T0, fillTo: T0 + H4 };
   assert.equal(resolveFill(t, [{ t: T0, o: 98, h: 99.9, l: 97, c: 98 }, { t: T0 + H4, o: 98, h: 101, l: 97, c: 100 }], M15), null);
+});
+
+test('resolveFill: a price already past the entry is not a fill until it trades back there', () => {
+  const mk = (dir, entry, stop, target) => ({ ...newTrade({ coin: 'BTC', name: 'BTC' }, { dir, type: 'sweep', label: 'x', grade: 'B', score: 78, entry, stop, target, level: 99 }, T0, 25), fillFrom: T0, fillTo: T0 + H4 });
+  const under = [{ t: T0, o: 98, h: 98.6, l: 97.8, c: 98.4 }, { t: T0 + M15, o: 98.4, h: 99, l: 98.1, c: 98.8 }];
+  assert.equal(resolveFill(mk('long', 100, 95, 110), under, M15), null, 'a long must not fill at 100 while the market trades at 98');
+  assert.equal(resolveFill(mk('short', 96, 101, 86), under, M15), null, 'same for shorts, mirrored');
+  const back = [...under, { t: T0 + 2 * M15, o: 98.8, h: 100.3, l: 98.7, c: 100.1 }];
+  assert.equal(resolveFill(mk('long', 100, 95, 110), back, M15).takenAt, T0 + 2 * M15);
+  const jump = [{ t: T0, o: 101, h: 101.5, l: 100.6, c: 100.8 }, { t: T0 + M15, o: 99.5, h: 99.8, l: 99.1, c: 99.4 }];
+  assert.equal(resolveFill(mk('long', 100, 95, 110), jump, M15).takenAt, T0 + M15, 'a jump over the entry still fills');
+});
+
+test('replay skips a market whose volume at the time was under the minimum, even if it is busy now', () => {
+  let some = 0;
+  for (const { mkt, bars } of markets) {
+    const { from, until, startPx } = gapFor(bars), i = bars.findIndex(b => b.t + H4 > from), vol = volumeAt(bars, i);
+    const all = replayGap(mkt, bars, from, until, startPx, [], 25);
+    some += all.length;
+    assert.equal(replayGap(mkt, bars, from, until, startPx, [], 25, 1e15).length, 0);
+    const quiet = bars.map((b, k) => (k < bars.length - 1 ? { ...b, v: b.v / 1e6 } : b)); // was quiet, got busy in the last candle
+    assert.equal(replayGap({ ...mkt, ctx: { ...mkt.ctx, vol24: 5e9 } }, quiet, from, until, startPx, [], 25, Math.max(3e6, vol / 1e3)).length, 0, mkt.coin);
+  }
+  assert.ok(some > 0);
 });
 
 test('replay on two missed days of live data: every trade is valid and filled inside its candle', () => {
@@ -75,17 +99,17 @@ for (const [name, drift] of [['', 0.0025], [' (valid only once price is inside t
 test('replay finds a pullback into a fresh FVG that happened while closed' + name, () => {
   const bars = [];
   let p = 100;
-  for (let i = 0; i < 200; i++) { const o = p, c = p * (1 + drift); bars.push({ t: T0 - 250 * H4 + i * H4, o, h: Math.max(o, c) * 1.004, l: Math.min(o, c) * 0.996, c, v: 100 }); p = c; }
+  for (let i = 0; i < 200; i++) { const o = p, c = p * (1 + drift); bars.push({ t: T0 - 250 * H4 + i * H4, o, h: Math.max(o, c) * 1.004, l: Math.min(o, c) * 0.996, c, v: 40000 }); p = c; }
   const a = bars[bars.length - 1];
-  bars.push({ t: a.t + H4, o: a.c, h: a.c * 1.03, l: a.c * 0.999, c: a.c * 1.028, v: 300 });
+  bars.push({ t: a.t + H4, o: a.c, h: a.c * 1.03, l: a.c * 0.999, c: a.c * 1.028, v: 120000 });
   const b = bars[bars.length - 1];
-  bars.push({ t: b.t + H4, o: b.c, h: b.c * 1.01, l: b.c * 0.997, c: b.c * 1.005, v: 150 });
+  bars.push({ t: b.t + H4, o: b.c, h: b.c * 1.01, l: b.c * 0.997, c: b.c * 1.005, v: 60000 });
   const gapLo = bars[bars.length - 3].h, gapHi = bars[bars.length - 1].l;
   const c = bars[bars.length - 1];
   // the app closes, then a candle dips into the gap and closes back up, then another candle forms
-  bars.push({ t: c.t + H4, o: c.c, h: c.c * 1.002, l: (gapLo + gapHi) / 2, c: c.c * 0.995, v: 120 });
+  bars.push({ t: c.t + H4, o: c.c, h: c.c * 1.002, l: (gapLo + gapHi) / 2, c: c.c * 0.995, v: 48000 });
   const d = bars[bars.length - 1];
-  bars.push({ t: d.t + H4, o: d.c, h: d.c * 1.004, l: d.c * 0.998, c: d.c * 1.001, v: 60 });
+  bars.push({ t: d.t + H4, o: d.c, h: d.c * 1.004, l: d.c * 0.998, c: d.c * 1.001, v: 24000 });
   const mkt = { coin: 'TEST', name: 'TEST', ctx: { funding: BASE_FUNDING_HR, vol24: 20e6 } };
   // the app stopped watching 1 minute into candle c and reopened 1 hour into the candle after d
   const got = replayGap(mkt, bars, c.t + 60e3, d.t + H4 + 3600e3, c.o, [], 25);
