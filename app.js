@@ -3,7 +3,7 @@
 // 4h candles load through a rate limiter, are cached in IndexedDB, and refresh when each 4h candle closes.
 import { analyze, thesis, fmtPrice, GRADES, H4, DAY, MIN_BARS } from './engine.js';
 import { drawChart } from './chart.js';
-import { newTrade, checkTick, checkBars, resolveFill, isTaken, shouldTake, stats, pnlAt } from './trades.js';
+import { newTrade, checkTick, checkBars, resolveFill, isTaken, shouldTake, stats, pnlAt, realistic } from './trades.js';
 import { replayGap, MAX_GAP } from './replay.js';
 import { about, assetName, logoSources, monogram, hueOf, cgIdOf, slimCg, slimInfo, unitOf, DEX_NAMES } from './info.js';
 import { createTerminal } from './terminal.js';
@@ -227,7 +227,9 @@ function upsertMarket(dex, u, c, ai) {
 }
 const seen = new Map(); // latest streamed price for every coin, even ones not loaded yet
 const universe = () => { const out = []; for (const m of M.values()) if (!m.meta.delisted && m.ctx.vol24 >= S.minVol) out.push(m); return out; };
-const activeDexes = () => [...new Set(universe().map(m => m.dex))];
+// Exchanges that need prices: every one with a scanned market, plus any with an open trade (its market may be under the volume minimum now)
+const tradeDexes = () => new Set(liveTrades().map(t => (t.coin.includes(':') ? t.coin.split(':')[0] : '')));
+const activeDexes = () => [...new Set([...universe().map(m => m.dex), ...tradeDexes()])];
 
 let dexesOk = false, ctxOk = false;
 async function loadDexes() {
@@ -241,7 +243,8 @@ async function loadDexes() {
 }
 async function refreshCtx(all) {
   let ok = true;
-  for (const d of all ? dexes : activeDexes()) {
+  const first = tradeDexes(); // exchanges with open trades load first, so their P&L shows sooner
+  for (const d of all ? [...dexes].sort((a, b) => first.has(b) - first.has(a)) : activeDexes()) {
     try {
       const [meta, ctxs] = await post(d ? { type: 'metaAndAssetCtxs', dex: d } : { type: 'metaAndAssetCtxs' });
       meta.universe.forEach((u, i) => { if (ctxs[i]) upsertMarket(d, u, ctxs[i], i); });
@@ -557,6 +560,7 @@ function tick() {
   if (opened.length || closed.length || replayed.length) noticeTrades();
   if (S.tab === 'scr') { if (tickN % 15 === 0) render(); else patchAll(); }
   else if (S.tab === 'live') patchLive();
+  else if (S.tab === 'res' && tickN % 5 === 0) renderTotals();
   term.tick();
   updateBadge();
   if (openCoin) patchSheet(); else if (openTradeId) patchTradeSheet();
@@ -617,26 +621,27 @@ function renderLive() {
 }
 function patchLive() {
   const now = Date.now();
-  let total = 0, totalR = 0, n = 0;
+  let total = 0, totalR = 0, n = 0, longs = 0, waiting = 0;
   for (const [id, el] of liveRows) {
     const t = T.get(id);
     if (!t || t.status !== 'live') continue;
-    const px = M.get(t.coin)?.live || t.entry;
+    const live = M.get(t.coin)?.live, has = live > 0, px = has ? live : t.entry;
     const { pnl, r } = pnlAt(t, px);
-    total += pnl; totalR += r; n++;
+    if (has) { total += pnl; totalR += r; } else waiting++; // no price yet: say so instead of showing it as flat
+    n++; if (t.dir === 'long') longs++;
     const q = el._q;
-    q.px.textContent = money(pnl); q.px.className = 'px num ' + signCls(pnl);
-    q.chg.textContent = fmtR(r); q.chg.className = 'chg num ' + signCls(r);
+    q.px.textContent = has ? money(pnl) : '–'; q.px.className = 'px num ' + (has ? signCls(pnl) : '');
+    q.chg.textContent = has ? fmtR(r) : 'no price yet'; q.chg.className = 'chg num ' + (has ? signCls(r) : '');
     const lab = (t.replayed ? '↺ ' : '') + t.label; // ↺ = filled while the app was closed
     q.l2.textContent = t.catching ? `${lab} · checking candles` : `${lab} · ${durShort(now - t.takenAt)} in · ${durShort(t.expiresAt - now)} left`;
     const span = t.target - t.stop;
     el.style.setProperty('--e', ((t.entry - t.stop) / span * 100).toFixed(1) + '%');
     el.style.setProperty('--p', Math.min(100, Math.max(0, (px - t.stop) / span * 100)).toFixed(1) + '%');
-    el.setAttribute('aria-label', `${t.name} ${t.dir}, grade ${t.grade}, ${money(pnl)}, ${fmtR(r)}${t.replayed ? ', filled while the app was closed' : ''}`);
+    el.setAttribute('aria-label', `${t.name} ${t.dir}, grade ${t.grade}, ${has ? `${money(pnl)}, ${fmtR(r)}` : 'no price yet'}${t.replayed ? ', filled while the app was closed' : ''}`);
   }
   const lp = $('livePnl');
   lp.textContent = money(total); lp.className = 'num ' + signCls(total);
-  $('liveSub').innerHTML = n ? `${n} open trade${n === 1 ? '' : 's'}<br>${fmtR(totalR)} total` : 'No open trades';
+  $('liveSub').innerHTML = n ? `${longs} long · ${n - longs} short<br>${fmtR(totalR)} total${waiting ? ` · ${waiting} waiting` : ''}` : 'No open trades';
 }
 const OUTCOME = { target: 'Target', stop: 'Stop', time: '48h exit' };
 function renderResults() {
@@ -654,12 +659,21 @@ function renderResults() {
     <span class="right"><span class="px num ${signCls(t.pnl)}">${money(t.pnl)}</span><span class="chg num ${signCls(t.r)}">${fmtR(t.r)}</span></span></button>`).join('');
   $('resEmpty').hidden = done.length > 0;
   $('copyRes').hidden = !done.length;
-  // Stops get hit sooner than targets, so closed trades alone read worse than the full picture while others are open.
-  const live = liveTrades().map(t => liveNow(t)), tot = all.r + live.reduce((a, x) => a + x.r, 0), n = all.n + live.length;
-  $('resAll').hidden = !all.n || !live.length;
-  $('resAll').innerHTML = `Counting the ${live.length} still open: <b class="num ${signCls(tot)}">${money(all.pnl + live.reduce((a, x) => a + x.pnl, 0))}</b>, avg ${fmtR(tot / n)} per trade. Losers close sooner than winners, so this is the fairer number.`;
+  renderTotals(done, all);
 }
-const liveNow = t => { const px = M.get(t.coin)?.live || t.entry; return { t, px, ...pnlAt(t, px) }; };
+function renderTotals(done = [...T.values()].filter(t => t.status === 'closed'), all = stats(done)) {
+  // Stops get hit sooner than targets, so closed trades alone read worse than the full picture while others are open.
+  const live = liveTrades().map(liveNow).filter(x => x.px), n = all.n + live.length;
+  const sum = l => l.reduce((a, x) => a + x.r, 0), cash = l => l.reduce((a, x) => a + x.pnl, 0);
+  $('resAll').hidden = !n || !live.length;
+  $('resAll').innerHTML = `Counting the ${live.length} still open: <b class="num ${signCls(cash(live) + all.pnl)}">${money(all.pnl + cash(live))}</b>, avg ${fmtR((all.r + sum(live)) / n)} per trade. Losers close sooner than winners, so this is the fairer number.`;
+  // The same trades, limited to what one person could hold at a time.
+  const px = new Map(live.map(x => [x.t.id, x])), kept = realistic([...done, ...live.map(x => x.t)], MAX_SIDE).map(t => px.get(t.id) || t);
+  $('resReal').hidden = kept.length === n;
+  $('resReal').innerHTML = `Holding at most ${MAX_SIDE} longs and ${MAX_SIDE} shorts, one per asset: <b class="num ${signCls(cash(kept))}">${money(cash(kept))}</b> over ${kept.length} trades, avg ${fmtR(sum(kept) / kept.length)}.`;
+}
+const MAX_SIDE = 5;
+const liveNow = t => { const px = M.get(t.coin)?.live || 0; return { t, px, ...pnlAt(t, px || t.entry) }; };
 
 // Every paper trade as text, open ones included, to paste to Claude or ChatGPT for a review. Paper trades only: nothing from the Trade tab.
 const etStamp = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' });
@@ -667,12 +681,13 @@ function resultsText() {
   const done = [...T.values()].filter(t => t.status === 'closed').sort((a, b) => a.takenAt - b.takenAt);
   const live = liveTrades().sort((a, b) => a.takenAt - b.takenAt).map(liveNow), now = Date.now();
   const n = v => (v == null ? '' : +Number(v).toPrecision(6)), sum = l => l.reduce((a, x) => a + x.r, 0).toFixed(1);
-  const row = (t, end, outcome, r, exit) => [t.grade, t.score, t.coin, t.dir, t.type, etStamp.format(t.takenAt).replace(',', ''), ((end - t.takenAt) / 3600e3).toFixed(1), outcome, r.toFixed(2), n(t.rr?.toFixed(2)), n(t.entry), n(t.stop), n(t.target), n(exit), t.replayed ? 1 : 0].join(',');
+  const priced = live.filter(x => x.px), none = live.length - priced.length;
+  const row = (t, end, outcome, r, exit) => [t.grade, t.score, t.coin, t.dir, t.type, etStamp.format(t.takenAt).replace(',', ''), ((end - t.takenAt) / 3600e3).toFixed(1), outcome, r == null ? '' : r.toFixed(2), n(t.rr?.toFixed(2)), n(t.entry), n(t.stop), n(t.target), n(exit), t.replayed ? 1 : 0].join(',');
   return [
-    `HL Swing paper trades, ${etStamp.format(now)} ET. ${done.length} closed (${sum(done)}R), ${live.length} open (${sum(live)}R at current prices). R is before fees and funding. Minimum volume $${S.minVol / 1e6}M.`,
+    `HL Swing paper trades, ${etStamp.format(now)} ET. ${done.length} closed (${sum(done)}R), ${live.length} open (${sum(priced)}R at current prices${none ? `, ${none} without a price yet` : ''}). R is before fees and funding. Minimum volume $${S.minVol / 1e6}M.`,
     'grade,score,market,side,setup,opened ET,hours held,outcome,R,planned RR,entry,stop,target,exit,replayed',
     ...done.map(t => row(t, t.exitAt, t.outcome, t.r, t.exit)),
-    ...live.map(x => row(x.t, now, 'open', x.r, x.px)),
+    ...live.map(x => row(x.t, now, 'open', x.px ? x.r : null, x.px || null)),
   ].join('\n');
 }
 async function copyResults() {

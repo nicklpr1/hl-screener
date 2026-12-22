@@ -126,3 +126,17 @@ export function stats(list) {
   s.avgR = s.n ? s.r / s.n : 0;
   return s;
 }
+
+// The trades a person could actually have held: at most `perSide` longs and `perSide` shorts open at once, and one trade
+// per asset (NVDA on two exchanges is one asset). Taken in the order they opened, best score first when tied.
+const assetOf = coin => coin.split(':').pop();
+export function realistic(trades, perSide = 5) {
+  const out = [];
+  let open = [];
+  for (const t of [...trades].sort((a, b) => a.takenAt - b.takenAt || b.score - a.score)) {
+    open = open.filter(x => x.status === 'live' || x.exitAt > t.takenAt);
+    if (open.some(x => assetOf(x.coin) === assetOf(t.coin)) || open.filter(x => x.dir === t.dir).length >= perSide) continue;
+    open.push(t); out.push(t);
+  }
+  return out;
+}

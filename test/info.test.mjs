@@ -53,6 +53,7 @@ test('k-prefixed coins are 1,000 units', () => {
   assert.match(logoSources('kPEPE')[0], /\/coins\/PEPE\.svg$/);
   assert.match(logoSources('xyz:NVDA')[0], /\/coins\/xyz:NVDA\.svg$/);
   assert.match(logoSources('xyz:NVDA').at(-1), /image-stock\/NVDA\.png$/);
+  assert.match(logoSources('para:ANTH').at(-1), /\/coins\/xyz:ANT\.svg$/, 'an aliased ticker never falls back to another company');
   assert.equal(monogram('xyz:SP500'), 'SP');
 });
 
