@@ -207,7 +207,7 @@ function runReplay(m, now) {
   const from = m.replayFrom, px = m.replayPx;
   delete m.replayFrom; delete m.replayPx;
   let got = [];
-  try { got = replayGap({ coin: m.coin, dex: m.dex, name: m.name, ctx: m.ctx }, m.bars, from, now, px, tradesFor(m.coin), S.risk); }
+  try { got = replayGap({ coin: m.coin, dex: m.dex, name: m.name, ctx: m.ctx }, m.bars, from, now, px, tradesFor(m.coin), S.risk, S.minVol); }
   catch (e) { console.warn('replay', m.coin, e); }
   for (const t of got) { t.catching = true; saveTrade(t); }
   if (got.length) scheduleCatchUp();
@@ -654,17 +654,25 @@ function renderResults() {
     <span class="right"><span class="px num ${signCls(t.pnl)}">${money(t.pnl)}</span><span class="chg num ${signCls(t.r)}">${fmtR(t.r)}</span></span></button>`).join('');
   $('resEmpty').hidden = done.length > 0;
   $('copyRes').hidden = !done.length;
+  // Stops get hit sooner than targets, so closed trades alone read worse than the full picture while others are open.
+  const live = liveTrades().map(t => liveNow(t)), tot = all.r + live.reduce((a, x) => a + x.r, 0), n = all.n + live.length;
+  $('resAll').hidden = !all.n || !live.length;
+  $('resAll').innerHTML = `Counting the ${live.length} still open: <b class="num ${signCls(tot)}">${money(all.pnl + live.reduce((a, x) => a + x.pnl, 0))}</b>, avg ${fmtR(tot / n)} per trade. Losers close sooner than winners, so this is the fairer number.`;
 }
+const liveNow = t => { const px = M.get(t.coin)?.live || t.entry; return { t, px, ...pnlAt(t, px) }; };
 
-// Every closed paper trade as text, to paste to Claude or ChatGPT for a review. Paper trades only: nothing from the Trade tab.
+// Every paper trade as text, open ones included, to paste to Claude or ChatGPT for a review. Paper trades only: nothing from the Trade tab.
 const etStamp = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 function resultsText() {
   const done = [...T.values()].filter(t => t.status === 'closed').sort((a, b) => a.takenAt - b.takenAt);
-  const n = v => (v == null ? '' : +Number(v).toPrecision(6));
+  const live = liveTrades().sort((a, b) => a.takenAt - b.takenAt).map(liveNow), now = Date.now();
+  const n = v => (v == null ? '' : +Number(v).toPrecision(6)), sum = l => l.reduce((a, x) => a + x.r, 0).toFixed(1);
+  const row = (t, end, outcome, r, exit) => [t.grade, t.score, t.coin, t.dir, t.type, etStamp.format(t.takenAt).replace(',', ''), ((end - t.takenAt) / 3600e3).toFixed(1), outcome, r.toFixed(2), n(t.rr?.toFixed(2)), n(t.entry), n(t.stop), n(t.target), n(exit), t.replayed ? 1 : 0].join(',');
   return [
-    `HL Swing paper trades, ${etStamp.format(Date.now())} ET. ${done.length} closed, ${liveTrades().length} open. R is before fees and funding.`,
+    `HL Swing paper trades, ${etStamp.format(now)} ET. ${done.length} closed (${sum(done)}R), ${live.length} open (${sum(live)}R at current prices). R is before fees and funding. Minimum volume $${S.minVol / 1e6}M.`,
     'grade,score,market,side,setup,opened ET,hours held,outcome,R,planned RR,entry,stop,target,exit,replayed',
-    ...done.map(t => [t.grade, t.score, t.coin, t.dir, t.type, etStamp.format(t.takenAt).replace(',', ''), ((t.exitAt - t.takenAt) / 3600e3).toFixed(1), t.outcome, t.r.toFixed(2), n(t.rr?.toFixed(2)), n(t.entry), n(t.stop), n(t.target), n(t.exit), t.replayed ? 1 : 0].join(',')),
+    ...done.map(t => row(t, t.exitAt, t.outcome, t.r, t.exit)),
+    ...live.map(x => row(x.t, now, 'open', x.r, x.px)),
   ].join('\n');
 }
 async function copyResults() {

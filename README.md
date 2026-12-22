@@ -43,19 +43,21 @@ Grades describe setup quality. They are not win rates, and so far they don't pre
 
 ### What the backtests say (Dec 22, 2026)
 
-The app's own rules on 83 markets (every market over $3M a day), Nov 1, 2025 to Dec 20, 2026, about 17,800 paper trades, after 0.045% a side in fees and before funding payments. Average R per trade:
+The app's own rules on 83 markets, counting each only while its volume was over $3M a day, Nov 1, 2025 to Dec 20, 2026, about 15,300 paper trades, after 0.045% a side in fees and before funding payments. Average R per trade:
 
 | Period | A | B | C | All |
 |---|---|---|---|---|
-| Nov 2025 to May 2026 | +0.03 | -0.04 | +0.04 | +0.01 |
-| May to Oct 2026 | -0.07 | -0.03 | -0.02 | -0.03 |
-| Nov to Dec 2026 | +0.09 | +0.06 | -0.03 | +0.02 |
+| Nov 2025 to May 2026 | +0.02 | -0.04 | +0.05 | +0.02 |
+| May to Oct 2026 | -0.06 | -0.02 | -0.03 | -0.03 |
+| Nov to Dec 2026 | +0.07 | +0.07 | -0.04 | +0.01 |
 
 - **No proven edge.** The setups come out about even after fees, and A and B don't reliably beat C.
 - **Tried and not shipped:** fewer trend points for very strong trends, a sliding penalty for stretched price, and a minimum sweep depth. Tuned on May to December it made A the best grade, but on November 2025 to May 2026, which it had never seen, it did nothing (A 0.01, C 0.03).
 - **No help in any consistent way:** break-even stops, 24h or 72h holds, 1.5R, 2R or 3R targets, a higher cutoff for taking trades.
 - **Leaning bad in all three periods, but within luck once trades in the same week are counted together:** HIP-3 entries while the underlying market is closed for the weekend (-0.15R, 1,566 trades) and entries 1.5 to 2.5 daily ATRs from the 20-day EMA (-0.08R). Worth re-checking with new data.
-- Limits: markets were picked by today's volume, funding scores use a neutral rate before November 2026, and older periods resolve exits on 1h or 2h candles (stop first when one candle touches both).
+- **Checked and not acted on:** sweeps, longs, C grades, targets of 3R or more, and entries while many other markets trigger the same way. Each can look bad for a few days, but none is at least 0.10R worse than the rest in all three periods. Sweeps with 10+ other markets firing within 4 hours came closest, but the gap disappears at 12+ or with a slightly different window.
+- **Losing streaks are normal here:** trades bunch up when the whole market moves, so about 1 in 9 four-day stretches lost 40R or more in total.
+- Limits: the 83 markets were picked by today's volume, funding scores use a neutral rate before November 2026, and older periods resolve exits on 1h or 2h candles (stop first when one candle touches both).
 
 HIP-4 outcome markets are left out: they settle at 0 or 1, so chart setups don't apply.
 
@@ -65,8 +67,8 @@ HIP-4 outcome markets are left out: they settle at 0 or 1, so chart setups don't
 - **No double counting:** each setup is taken once (identified by its FVG, swept level, breakout level, or the day for EMA pullbacks). A market gets one live trade per direction and setup type at a time, with a 4-hour cooldown after it closes.
 - **Closing:** at the target, at the stop (at the worse of the stop and the price if it jumps through), or at market after 48 hours.
 - **Live tab:** each trade's P&L in dollars and R every second, a stop-to-target bar, and total open P&L.
-- **Results tab:** total closed P&L, win rate and average R, split by grade A, B and C, plus every closed trade. **Copy results** puts every closed paper trade on the clipboard as text, to paste to Claude or ChatGPT for a review (paper trades only, nothing from the Trade tab).
-- **While the app is closed:** nothing is missed. On reopen after 3+ minutes away, each scanned market's missed 4h candles are replayed one at a time, graded as the live app would have at each price along the way, and any setup that was in its zone and graded C or better becomes a trade (marked ↺). Against a step-by-step simulation of the open app on 1,136 day-long absences, the replay finds 95% of the trades it would have taken. 15-minute candles then pin the exact fill (inside the fill candle only the stop counts) and check the stop and target from there. Exits on trades that were already open are caught the same way; a candle that touched both the stop and the target counts as the stop. Replays cover up to 7 days.
+- **Results tab:** total closed P&L, win rate and average R, split by grade A, B and C, plus every closed trade. While trades are open it also shows the total with them counted, because stops get hit sooner than targets and closed trades alone read too low. **Copy results** puts every paper trade, open ones at the current price, on the clipboard as text, to paste to Claude or ChatGPT for a review (paper trades only, nothing from the Trade tab).
+- **While the app is closed:** on reopen after 3+ minutes away, each scanned market's missed 4h candles are replayed one at a time, graded as the live app would have at each price along the way, and any setup that was in its zone and graded C or better becomes a trade (marked ↺). A market is replayed only for candles where its volume at the time was over the minimum, so one that got busy because it moved isn't added after the fact. Against a step-by-step simulation of the open app on 1,266 day-long absences that start and end mid-candle, the replay finds 89% of the trades it would have taken, 3% of what it adds is extra, and fills average the same price. 15-minute candles then pin the exact fill (price has to trade at the entry, not just be beyond it; inside the fill candle only the stop counts) and check the stop and target from there. Exits on trades that were already open are caught the same way; a candle that touched both the stop and the target counts as the stop. Replays cover up to 7 days.
 - P&L is before fees and funding. Trades are stored on the phone (IndexedDB), not in the cloud.
 
 ## What each asset is
