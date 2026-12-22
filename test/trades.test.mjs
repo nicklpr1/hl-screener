@@ -1,6 +1,6 @@
 // Paper-trade tests. Run with: npm test
 import assert from 'node:assert/strict';
-import { newTrade, checkTick, checkBars, isTaken, setupKey, shouldTake, stats, pnlAt, HOLD_MS, COOLDOWN_MS, MIN_TAKE_SCORE } from '../trades.js';
+import { newTrade, checkTick, checkBars, isTaken, setupKey, shouldTake, stats, pnlAt, realistic, HOLD_MS, COOLDOWN_MS, MIN_TAKE_SCORE } from '../trades.js';
 
 let passed = 0;
 const test = (name, fn) => { fn(); passed++; console.log('ok -', name); };
@@ -112,6 +112,15 @@ test('stats: win rate, average R and P&L', () => {
   assert.equal(s.n, 3); assert.equal(s.wins, 2); assert.equal(s.pnl, 105); assert.equal(s.r, 3); assert.equal(s.avgR, 1);
   assert.equal(s.targets, 2); assert.equal(s.stops, 1);
   assert.equal(stats([]).winRate, 0);
+});
+
+test('realistic: caps each side, one trade per asset, and frees the slot when a trade closes', () => {
+  const t = (coin, dir, takenAt, exitAt, score = 70) => ({ id: coin + takenAt, coin, dir, score, takenAt, exitAt, status: exitAt ? 'closed' : 'live' });
+  const ids = l => l.map(x => x.id);
+  assert.deepEqual(ids(realistic([t('A', 'long', 1), t('B', 'long', 2), t('C', 'long', 3), t('D', 'short', 4)], 2)), ['A1', 'B2', 'D4']);
+  assert.deepEqual(ids(realistic([t('A', 'long', 1, 5), t('B', 'long', 2), t('C', 'long', 6)], 2)), ['A1', 'B2', 'C6'], 'a closed trade frees its slot');
+  assert.deepEqual(ids(realistic([t('xyz:NVDA', 'long', 1), t('io:NVDA', 'long', 2), t('xyz:NVDA', 'short', 3)], 5)), ['xyz:NVDA1'], 'same asset on two exchanges is one bet');
+  assert.deepEqual(ids(realistic([t('A', 'long', 1, null, 65), t('B', 'long', 1, null, 90)], 1)), ['B1'], 'best score first when tied');
 });
 
 console.log(`\n${passed} trade tests passed`);

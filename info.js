@@ -1,5 +1,5 @@
 // What each market is: names, logos and the About card's figures. Pure: no DOM, no network, no storage.
-import { CG, KIND, ASOF, profileOf, liveFundamentals } from './assets.js';
+import { ALIAS, CG, KIND, ASOF, profileOf, liveFundamentals } from './assets.js';
 
 export const DEX_NAMES = { xyz: 'trade[XYZ]', para: 'Paragon', io: 'EntropyIO', km: 'Markets by Kinetiq', mkts: 'Markets by Kinetiq', flx: 'Felix', vntl: 'Ventuals', hyna: 'HyENA', abcd: 'ABCDEx', cash: 'dreamcash' };
 
@@ -78,8 +78,10 @@ export function kindOf(coin) {
 export function logoSources(coin, cg) {
   const out = [`https://app.hyperliquid.xyz/coins/${coin.includes(':') ? coin : unitOf(coin).base}.svg`];
   if (cg?.img) out.push(cg.img);
-  const p = profileOf(coin);
-  if (p && p.sh) out.push(`https://financialmodelingprep.com/image-stock/${tickerOf(coin) === 'PURRDAT' ? 'PURR' : tickerOf(coin)}.png`);
+  const p = profileOf(coin), same = ALIAS[tickerOf(coin)];
+  // An aliased ticker (ANTH is Anthropic's ANT) can belong to another company, so reuse the known market's icon instead
+  if (same) out.push(`https://app.hyperliquid.xyz/coins/xyz:${same}.svg`);
+  else if (p && p.sh) out.push(`https://financialmodelingprep.com/image-stock/${tickerOf(coin) === 'PURRDAT' ? 'PURR' : tickerOf(coin)}.png`);
   return out;
 }
 export function monogram(coin) {
