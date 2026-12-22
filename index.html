@@ -140,6 +140,7 @@ table.gt{width:100%;border-collapse:separate;border-spacing:0;background:var(--p
 .gt th:first-child,.gt td:first-child{text-align:left}
 .gt th{color:var(--dim);font-weight:600;font-size:12.5px}
 .gt tr:last-child td{border-bottom:0;font-weight:800}
+.copyres{margin:0 0 12px}
 .tabs{position:fixed;left:0;right:0;bottom:0;z-index:10;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));background:rgba(13,28,36,.94);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);border-top:1px solid var(--line);padding:4px 8px calc(env(safe-area-inset-bottom) + 4px)}
 .tabs button{border:0;background:none;color:var(--faint);display:grid;justify-items:center;gap:1px;font-size:11.5px;font-weight:700;min-height:50px;position:relative;padding:5px 0 3px}
 .tabs svg{width:24px;height:24px}
@@ -165,6 +166,7 @@ table.gt{width:100%;border-collapse:separate;border-spacing:0;background:var(--p
     <thead><tr><th>Grade</th><th>Trades</th><th>Win</th><th>Avg R</th><th>P&amp;L</th></tr></thead>
     <tbody id="gradeRows"></tbody>
   </table>
+  <button class="btn wide copyres" id="copyRes" hidden>Copy results to share with Claude</button>
   <div id="resList" aria-label="Closed paper trades"></div>
   <div class="empty" id="resEmpty" hidden>No closed trades yet. A live trade lands here when it hits its target or stop, or after 48 hours.</div>
 </section>
@@ -293,6 +295,7 @@ h3{font-size:13px;color:var(--dim);font-weight:700;margin:18px 0 8px}
     </select>
     <h3>How grades work</h3>
     <p>Each market gets its best 1 to 2 day swing setup from 4h candles: a pullback into a 4h fair value gap or the daily 20 EMA in a trend, a sweep of a prior low or high that closes back inside, or a retest of a fresh 20-day breakout. The score adds trend strength (30), funding vs the normal 11% APR (15), entry location and setup quality (25), reward vs risk (15) and liquidity (10). A is 85+, B 75+, C 62+. A setup more than one 4h ATR from its entry can't be an A.</p>
+    <p><b>What testing says so far:</b> over 14 months of past prices (about 17,800 paper trades), these setups came out about even after fees, and A and B did not beat C. Treat a grade as a description of the setup, not as odds of winning.</p>
     <p>Prices stream live every second. Candles load at about 30 markets a minute to stay under Hyperliquid's rate limit, then stay cached on this phone and refresh as each 4h candle closes. HIP-4 outcome markets are left out: they settle at 0 or 1, so chart setups don't apply.</p>
     <h3>How paper trades work</h3>
     <p>When a setup graded C or better reaches its entry, a paper trade opens at that price, sized so the stop loses your risk per trade. It moves to Live and leaves the screener, so a new setup can form on that market. Each setup is taken once, and a market gets one live trade per direction and setup type at a time. Trades close at the target, at the stop (at the worse price if it gaps through), or at market after 48 hours. Results show the outcome and the R and dollar P&amp;L, before fees and funding.</p>
