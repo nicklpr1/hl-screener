@@ -653,6 +653,22 @@ function renderResults() {
     <span class="l2"><span class="oc ${t.outcome}">${OUTCOME[t.outcome]}</span> · ${t.replayed ? '↺ ' : ''}${esc(t.label)} · ${durShort(Date.now() - t.exitAt)} ago</span></span>
     <span class="right"><span class="px num ${signCls(t.pnl)}">${money(t.pnl)}</span><span class="chg num ${signCls(t.r)}">${fmtR(t.r)}</span></span></button>`).join('');
   $('resEmpty').hidden = done.length > 0;
+  $('copyRes').hidden = !done.length;
+}
+
+// Every closed paper trade as text, to paste to Claude or ChatGPT for a review. Paper trades only: nothing from the Trade tab.
+const etStamp = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+function resultsText() {
+  const done = [...T.values()].filter(t => t.status === 'closed').sort((a, b) => a.takenAt - b.takenAt);
+  const n = v => (v == null ? '' : +Number(v).toPrecision(6));
+  return [
+    `HL Swing paper trades, ${etStamp.format(Date.now())} ET. ${done.length} closed, ${liveTrades().length} open. R is before fees and funding.`,
+    'grade,score,market,side,setup,opened ET,hours held,outcome,R,planned RR,entry,stop,target,exit,replayed',
+    ...done.map(t => [t.grade, t.score, t.coin, t.dir, t.type, etStamp.format(t.takenAt).replace(',', ''), ((t.exitAt - t.takenAt) / 3600e3).toFixed(1), t.outcome, t.r.toFixed(2), n(t.rr?.toFixed(2)), n(t.entry), n(t.stop), n(t.target), n(t.exit), t.replayed ? 1 : 0].join(',')),
+  ].join('\n');
+}
+async function copyResults() {
+  try { await navigator.clipboard.writeText(resultsText()); toast('Results copied. Paste them to Claude.'); } catch { toast('Copy blocked by the browser'); }
 }
 
 function setTab(tab) {
@@ -1072,6 +1088,7 @@ function bindSeg(id, key) {
   });
 }
 function bindUI() {
+  $('copyRes').addEventListener('click', copyResults);
   document.addEventListener('error', onLogoError, true); // image errors don't bubble
   bindSeg('segType', 'type');
   bindSeg('segSide', 'side');

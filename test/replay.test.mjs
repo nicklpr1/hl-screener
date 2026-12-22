@@ -71,10 +71,11 @@ test('replay respects trades that are already live', () => {
   assert.ok(!again.some(t => t.dir === blocker.dir && t.type === blocker.type), 'same direction and type should be blocked while live');
 });
 
-test('replay finds a pullback into a fresh FVG that happened while closed', () => {
+for (const [name, drift] of [['', 0.0025], [' (valid only once price is inside the candle: at its open the stop is still too wide)', 0.0004]])
+test('replay finds a pullback into a fresh FVG that happened while closed' + name, () => {
   const bars = [];
   let p = 100;
-  for (let i = 0; i < 200; i++) { const o = p, c = p * 1.0025; bars.push({ t: T0 - 250 * H4 + i * H4, o, h: Math.max(o, c) * 1.004, l: Math.min(o, c) * 0.996, c, v: 100 }); p = c; }
+  for (let i = 0; i < 200; i++) { const o = p, c = p * (1 + drift); bars.push({ t: T0 - 250 * H4 + i * H4, o, h: Math.max(o, c) * 1.004, l: Math.min(o, c) * 0.996, c, v: 100 }); p = c; }
   const a = bars[bars.length - 1];
   bars.push({ t: a.t + H4, o: a.c, h: a.c * 1.03, l: a.c * 0.999, c: a.c * 1.028, v: 300 });
   const b = bars[bars.length - 1];
@@ -100,6 +101,27 @@ test('nothing is replayed before the app stopped watching', () => {
   const { mkt, bars } = markets[0];
   const end = bars[bars.length - 1].t + 3600e3;
   assert.equal(replayGap(mkt, bars, end, end + 1000, bars[bars.length - 1].c, [], 25).length, 0);
+});
+
+// One real 4h candle from the fixtures, replayed on its own
+function oneCandle(coin, i) {
+  const { mkt, bars } = markets.find(m => m.mkt.coin === coin);
+  return { b: bars[i], got: replayGap(mkt, bars.slice(0, i + 1), bars[i].t, bars[i].t + H4, bars[i].o, [], 25) };
+}
+
+test('replay keeps watching a setup that first reaches its zone graded under C', () => {
+  const { b, got } = oneCandle('BTC', 189);
+  const t = got.find(x => x.dir === 'long' && x.type === 'sweep');
+  assert.ok(t && t.score >= MIN_TAKE_SCORE);
+  assert.ok(t.entry < b.o && t.entry > b.l, 'fills at the first price that grades C, not at the open or the low');
+});
+
+test('a setup that appears mid-candle fills where price first made it valid, not at the best price of the candle', () => {
+  const { b, got } = oneCandle('BTC', 150);
+  const t = got.find(x => x.dir === 'short' && x.type === 'sweep');
+  assert.ok(t);
+  assert.ok(t.entry < b.o && t.entry > b.l && t.entry < b.h);
+  assert.ok(b.o - t.entry < 0.2 * (b.o - b.l), 'close to the open, where it first qualified');
 });
 
 console.log(`\n${passed} replay tests passed`);

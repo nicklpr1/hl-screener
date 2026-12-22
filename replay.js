@@ -4,7 +4,7 @@
 // at each moment, and returns the paper trades it would have opened:
 // - a setup graded C or better already in its entry zone when a candle opened, filled at that open, or
 // - a setup whose entry (trigger) price was reached inside a candle, filled at the first price where the
-//   live app would have seen it "In zone".
+//   live app would have seen it "In zone" and graded C or better.
 // Each returned trade carries fillFrom/fillTo (the window its entry was reached in); trades.resolveFill
 // later pins the exact fill on 15m candles and drops it if the entry never actually printed.
 import { analyze, thesis, H4, MIN_BARS } from './engine.js';
@@ -26,28 +26,38 @@ export function replayGap(mkt, bars, from, until, startPx, existing, riskUsd) {
     const at = px => analyze({ ...mkt, bars: [...hist, { t: b.t, o: b.o, h: Math.max(b.o, p0, px), l: Math.min(b.o, p0, px), c: px, v: 0 }], price: px });
     const r0 = at(p0);
     if (!r0.ok) continue;
-    for (const s of r0.setups) {
+    // Some setups only become valid as price moves inside the candle (at the open the stop was still too wide, say).
+    // The live app sees those, so look at both ends of the candle too, then walk price there from where it started:
+    // the trade opens at the first price that qualifies, not at the candle's extreme.
+    const known = new Set(r0.setups.map(s => setupKey(mkt.coin, s, sliceStart)));
+    const late = [];
+    for (const px of [b.l, b.h]) for (const s of at(px).setups) {
+      const k = setupKey(mkt.coin, s, sliceStart);
+      if (s.trigger != null && !known.has(k)) { known.add(k); late.push({ s, end: px }); }
+    }
+    for (const { s, end } of [...r0.setups.map(s => ({ s })), ...late]) {
       let pick = null, res = null;
-      if (s.inZone) {
+      if (end == null && shouldTake(s)) {
         if (first) continue; // the live app already saw this one
         pick = s; res = r0;
       } else if (s.trigger != null) {
-        // Walk price from the trigger toward the candle's extreme, as the live app would have seen it, and take
-        // the first price where this setup is in zone. It can be missing near the top of a zone (stop too far
-        // for a swing), so keep going rather than stopping at the first miss.
-        const long = s.dir === 'long', step = 0.05 * r0.hATR, extreme = long ? b.l : b.h;
-        if (long ? s.trigger < extreme : s.trigger > extreme) continue; // price never got there in this candle
+        // Walk price toward the candle's extreme, as the live app would have seen it, and take the first price where
+        // this setup is in zone and graded C or better. Either can start or stop being true along the way (the stop
+        // is too far for a swing near the top of a zone; the score rises as R:R improves), so check every step.
+        const long = s.dir === 'long', step = 0.05 * r0.hATR;
+        const to = end ?? (long ? b.l : b.h), start = end != null || s.inZone ? p0 : s.trigger;
+        if (end == null && (long ? start < to : start > to)) continue; // price never got there in this candle
         const key = setupKey(mkt.coin, s, sliceStart);
-        const n = Math.min(80, Math.floor(Math.abs(s.trigger - extreme) / step));
-        const prices = Array.from({ length: n + 1 }, (_, k) => s.trigger + (long ? -k : k) * step);
-        if (prices[prices.length - 1] !== extreme) prices.push(extreme);
+        const n = Math.min(80, Math.floor(Math.abs(start - to) / step)), way = to < start ? -step : step;
+        const prices = Array.from({ length: n + 1 }, (_, k) => start + k * way);
+        if (prices[prices.length - 1] !== to) prices.push(to);
         for (const p of prices) {
           const r1 = at(p);
           const s1 = r1.setups.find(x => x.dir === s.dir && x.type === s.type && setupKey(mkt.coin, x, sliceStart) === key);
-          if (s1?.inZone) { pick = s1; res = r1; break; }
+          if (shouldTake(s1)) { pick = s1; res = r1; break; }
         }
       }
-      if (!pick || !shouldTake(pick) || isTaken(seen, mkt.coin, pick, sliceStart)) continue;
+      if (!pick || isTaken(seen, mkt.coin, pick, sliceStart)) continue;
       const t = newTrade(mkt, pick, sliceStart, riskUsd, thesis(res, pick));
       if (!t) continue;
       Object.assign(t, { replayed: true, fillFrom: sliceStart, fillTo: sliceEnd });
